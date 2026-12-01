@@ -27,6 +27,7 @@
 #include "server/HomeScreenShell.h"
 #include "server/LanHttp.h"
 #include "server/LocalChannel.h"
+#include "server/OwnerHandoff.h"
 #include "common/Edition.h"
 #include "common/Logger.h"
 #include "common/PairingCrypto.h"
@@ -1128,6 +1129,12 @@ void HttpServer::processRequest(QTcpSocket* socket, const QByteArray& requestDat
 {
     HttpRequest req = HttpParser::parse(requestData);
     req.clientAddress = socket->peerAddress().toString();
+    // Both ends of the connection, from the socket and from nothing the
+    // request says: who holds the far one is read by them (OwnerHandoff).
+    req.clientPort = socket->peerPort();
+    req.serverAddress = socket->localAddress().toString();
+    req.serverPort = socket->localPort();
+    req.serverTls = qobject_cast<QSslSocket*>(socket) != nullptr;
     // Empty on plain HTTP: no such property there.
     req.tlsSpki = socket->property(TLS_SPKI_PROPERTY).toByteArray();
 
@@ -1325,6 +1332,16 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
         return;
     }
 
+    // The owner's link traded for its nonce (server/OwnerHandoff.h), ahead of
+    // every gate below and whichever way it came: the trade checks for itself
+    // all that it needs, and a refusal spends the nonce, which a gate that
+    // refused first would leave waiting.
+    if (req.path == QLatin1String(OwnerHandoff::kTradePath)) {
+        respond(m_OwnerHandoffTrade ? m_OwnerHandoffTrade(req, arrival == Arrival::Socket)
+                                    : HttpResponse::error(404, "Not Found"));
+        return;
+    }
+
     // A TV on plain HTTP takes a path of its own from here: none of what
     // follows reads its requests, and none of its privileges are a TV's.
     if (req.lanHttp) {
@@ -1350,11 +1367,33 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
     // this machine. It reaches the routes named for it and no other — not a
     // page, not a stream, not a session — and it carries no cookie: whatever
     // such a request holds, none is read.
+    //
+    // Who asks comes first, whatever it asks (RequestGuard::localChannelGate):
+    // read by the channel from the caller's own token, never from the request.
     const bool viaLocal = (arrival == Arrival::Local);
     req.localChannel = viaLocal;
-    if (viaLocal && !RequestGuard::localChannelRoute(req.method, req.path)) {
-        respond(HttpResponse::error(404, "Not Found"));
-        return;
+    if (viaLocal) {
+        const RequestGuard::LocalVerdict verdict =
+            mw::localchannel::verdictOf(req.localCaller, req.localChannelService);
+        switch (RequestGuard::localChannelGate(req.method, req.path, verdict)) {
+        case RequestGuard::LocalGate::Forbidden: {
+            using Kind = mw::localchannel::RefusalLog::Kind;
+            const Kind kind = verdict == RequestGuard::LocalVerdict::Sandboxed ? Kind::Sandboxed
+                              : verdict == RequestGuard::LocalVerdict::Unreadable
+                                  ? Kind::Unreadable
+                                  : Kind::StandardAccount;
+            const QString line = mw::localchannel::refusals().note(kind);
+            if (!line.isEmpty()) Logger::info(line);
+            respond(HttpResponse::json(QJsonObject{{"error", "forbidden"}}, 403));
+            return;
+        }
+        case RequestGuard::LocalGate::NotFound:
+            respond(HttpResponse::error(404, "Not Found"));
+            return;
+        case RequestGuard::LocalGate::Pass:
+            mw::localchannel::logAdmitted(req.localCallerLabel, req.method, req.path);
+            break;
+        }
     }
 
     const bool peerLocal = arrival == Arrival::Socket && isLocalRequest(req.clientAddress);
@@ -1996,6 +2035,21 @@ HttpResponse HttpServer::staticFileAnswer(const HttpRequest& req, Arrival arriva
         resp.contentType = "application/json";
         resp.body = "{\"version\":\"" + QCoreApplication::applicationVersion().toUtf8() + "\"}\n";
         resp.headers["Cache-Control"] = "no-cache, must-revalidate";
+        return resp;
+    }
+
+    // The page a link of this machine opens first (server/OwnerHandoff.h),
+    // under a policy of its own: its files and nothing else, no referrer, and
+    // nothing of it kept.
+    if (req.path == QLatin1String(OwnerHandoff::kPagePath) ||
+        req.path == QLatin1String(OwnerHandoff::kPageFile)) {
+        HttpResponse resp = m_StaticFiles->serveFile(QLatin1String(OwnerHandoff::kPageFile));
+        resp.headers.remove(QStringLiteral("ETag"));
+        resp.headers.remove(QStringLiteral("Last-Modified"));
+        resp.headers["Content-Security-Policy"] = QLatin1String(OwnerHandoff::kPagePolicy);
+        resp.headers["Referrer-Policy"] = "no-referrer";
+        resp.headers["Cache-Control"] = "no-store";
+        if (req.method == QLatin1String("HEAD")) resp.body.clear();
         return resp;
     }
 

@@ -18,8 +18,8 @@
 | `--log <path>` | Write the log to this file instead of the default log folder. Read before anything else, so the first line lands there. | — |
 | `--config <path>` | Read and write the settings from this file instead of `settings.json` in the data folder. Created if absent. | the whole file |
 | `--dev` | An isolated development instance: its own data folder (`…-dev`), its own ports (HTTP `48080`, HTTPS `48443`, signaling `48501`, its slots' signaling ports at 48598-48645, past both editions' stream blocks; its own stream block 48574-48597 and media pool 46200-46231), no single-instance lock, so it runs beside an installed server. | — |
-| `--debug` | Debug mode for this run: the options of a debug build, and the browsers' console sent to the client log ([§3.8](03-Backend.md#38-diagnostics-debug-mode-verbose-logs-the-logs-archive)). | `debug_mode` (either turns it on) |
-| `--verbose` | Verbose logs for this run: DEBUG lines, libdatachannel and Qt network diagnostics, the browsers' pipeline diagnostics. | `verbose_logs` (either turns it on) |
+| `--debug` | Debug mode for this run: the options of a debug build, the browsers' whole console sent to the client log, and the verbose logs ([§3.8](03-Backend.md#38-diagnostics-debug-mode-verbose-logs-the-logs-archive)). | `debug_mode` (either turns it on) |
+| `--verbose` | Verbose logs alone for this run, without the debug options: DEBUG lines, libdatachannel and Qt network diagnostics, the browsers' pipeline diagnostics. | `debug_mode` (which brings them too) |
 | `--autostart` | Started at login: no browser tab is opened, and a second launch does not surface the admin page. Used by the login item. | — |
 | `--noadmin` | Booth mode: the hosts already set up are streamed, with no admin page, no host change and no new device, even from this machine, until a restart without the flag. | `share_in_booth_mode` (sharing while in booth mode) |
 
@@ -35,7 +35,7 @@ Each one talks to the running server and exits: `0` when it was done, `1` otherw
 | `--clear-admin-password` | Removes that password: only this machine opens the admin page, and the machines that had unlocked it are signed out of it. Asks for confirmation, or `--yes`. | `admin_password` |
 | `--enable-internet` | Turns the Internet link on: prints the consent text and asks for `yes` on the terminal, or `--yes`. Then says whether a UPnP router answered, or what to forward by hand. Refused on a LAN-only instance (`MW_LAN_ONLY`). | `internet_access_enabled`, `internet_consent` |
 | `--yes` | With `--enable-internet` or `--clear-admin-password`: agree without a question, for a script or an unattended install. | — |
-| `--open-link` | Opens the server's page in the browser, signed in as this machine's owner. | — |
+| `--open-link` | Opens the server's page in the browser, signed in as this machine's owner. When no such link can be had, it opens the admin page without signing in (not under `--dev`), and says why in `moonlightweb-openlink.log`, beside the server's log. | — |
 | `--print-link` | Prints the link `--open-link` would open instead. It works once, for ten minutes: send it through a pipe, never into a file. | — |
 | `--max-allowed-frame-rate <fps>` | The administrator's frame rate: no stream goes above it, whatever each viewer's Settings say. `0` lifts it. | `max_allowed_frame_rate` |
 | `--max-allowed-bitrate <mbps>` | The administrator's bitrate, in Mbps. `0` lifts it. | `max_allowed_bitrate` |

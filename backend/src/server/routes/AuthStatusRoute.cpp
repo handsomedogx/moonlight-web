@@ -91,9 +91,9 @@ void registerAuthStatusRoute(RestRouter& router, AuthManager& authManager, AuthS
                 const QString address = AuthManager::attemptAddress(req.clientAddress, req.headers);
                 const bool password = authManager.accessPasswordEnabled();
                 obj["remaining"] = password ? authManager.accessPasswordRemaining(address)
-                                             : authManager.remainingAttempts(address);
+                                            : authManager.remainingAttempts(address);
                 const int lockoutSecs = password ? authManager.accessPasswordLockout(address)
-                                                  : authManager.lockoutSeconds(address);
+                                                 : authManager.lockoutSeconds(address);
                 if (lockoutSecs > 0) obj["lockout_seconds"] = lockoutSecs;
             }
         }

@@ -492,7 +492,7 @@
         "gone": "此请求已过期或已被处理。该设备会自动显示新代码：请重新扫描。",
         "notAllowed": "只有管理员才能让此设备加入。",
         "notAllowedShort": "此浏览器无法让该设备加入。请联系此服务器的管理员。",
-        "reappairNeeded": "此设备是在 0.4.4 版本之前配对的。请重新配对，才能让电视加入。",
+        "reappairNeeded": "此设备是在 0.5.0 版本之前配对的。请重新配对，才能让电视加入。",
         "shortHint": "您不是管理员：这台电视将获准加入 {{hours}} 小时，直到 {{until}}。",
         "shortHintEarlier": "如果此设备退出登录，电视也会提前退出。管理员会收到通知，并可撤销其访问。",
         "shortApprove": "允许加入 {{hours}} 小时"
@@ -801,7 +801,6 @@
         "internet": "互联网",
         "enableInternet": "启用互联网访问",
         "sharedPortsBox": "所有串流共用一个端口",
-        "tcp443Box": "同时通过 TCP 443",
         "sharedPortsRestartWaiting": "服务器将在没有串流运行时重新启动，以应用此设置。",
         "sharedPortsRestarting": "服务器正在重新启动，以应用此设置…",
         "sharedPortsConfirm": "应用此设置会重新启动服务器。此页面会自动重新连接；正在进行的串流不会中断，重启会等它结束。",
@@ -948,13 +947,9 @@
         "hostAppImageUnreadable": "无法读取这张图片。",
         "hostAppsSaveFailed": "保存失败：{{message}}",
         "debugMode": "调试模式",
-        "debugModeDesc": "显示调试版本才有的选项（例如视频增强着色器列表），并把每个浏览器的控制台发送到服务器日志，这样问题在浏览器端的情况也会出现在下载的日志中。",
-        "debugModeOn": "调试模式已开启：此后打开的页面会发送其控制台",
+        "debugModeDesc": "显示调试版本才有的选项（例如视频增强着色器列表），并记录错误报告所需的一切：每个浏览器的完整控制台、日志通常省略的详细内容，以及网络库自身的日志。日志会增长得快得多。",
+        "debugModeOn": "调试模式已开启：此后打开的页面会发送其完整控制台",
         "debugModeOff": "调试模式已关闭",
-        "verboseLogs": "详细日志",
-        "verboseLogsDesc": "保留日志通常省略的详细内容，加入网络库自身的日志，并让浏览器输出串流诊断信息。日志会增长得快得多。",
-        "verboseLogsOn": "详细日志已开启",
-        "verboseLogsOff": "详细日志已关闭",
         "setByCommandLine": "本次运行已开启：服务器以 {{flag}} 启动。",
         "logs": "日志",
         "logsDesc": "每种日志中最新的一份（服务器、最近一次串流、浏览器……）打包成一个 .zip，可附加到电子邮件或 GitHub issue。为保护您的隐私、让日志可以放心分享，打包前会先移除 PIN、密钥和指向此实例的链接，并替换 IP 地址、计算机名和用户名。",
@@ -978,6 +973,22 @@
         "accessPasswordMismatch": "两次密码不一致。",
         "accessPasswordRevoke": "此操作会断开所有通过访问密码登录的会话，是否继续？",
         "accessPasswordSaved": "访问设置已保存"
+    },
+    "feedback": {
+        "title": "反馈",
+        "desc": "告诉 MoonlightWeb 团队哪些功能好用、哪些不好用。仅由版主阅读。",
+        "open": "发送反馈",
+        "dialogTitle": "发送反馈",
+        "message": "消息",
+        "email": "电子邮件（可选，以便我们回复）",
+        "includeVersion": "附带版本信息（{{details}}）",
+        "notice": "经由我们的服务器发送给 MoonlightWeb 团队，并由版主在一个私有 Discord 频道中阅读。消息由 Discord 托管；处理完毕后即被删除，最长不超过 12 个月。如需删除，请回复我们的邮件或在 Discord 上提出。",
+        "privacy": "隐私",
+        "send": "发送",
+        "sending": "正在发送…",
+        "sent": "谢谢，您的消息已发送",
+        "rateLimited": "消息过多，请一小时后重试",
+        "unavailable": "反馈功能暂时不可用"
     },
     "stream": {
         "stop": "停止",
@@ -1121,7 +1132,6 @@
         "micUnmute": "取消静音我的麦克风",
         "micDenied": "麦克风被阻止：请在浏览器中允许此网站使用麦克风以发送你的声音。",
         "micError": "无法打开你的麦克风。",
-        "micUnavailable": "未发送麦克风：{{why}}。",
         "micStartsOff": "麦克风已关闭：点击 🎤 或按 {{combo}} 开始说话。",
         "micDeviceMissing": "找不到所选麦克风：已改用系统麦克风。",
         "micOn": "麦克风已开启",
@@ -1129,6 +1139,7 @@
         "mute": "静音",
         "unmute": "取消静音",
         "gamingExitTitle": "退出鼠标游戏模式",
+        "gamingExitShort": "退出",
         "gamingExitDesc": "释放鼠标并退出全屏",
         "closeOverlay": "隐藏",
         "mouseMode": "鼠标模式：{{mode}}",
@@ -1479,5 +1490,8 @@
         "action": "请我喝杯咖啡",
         "hideToggle": "在应用中隐藏 Buy me a coffee",
         "tooltip": "支持 MoonlightWeb"
+    },
+    "handoff": {
+        "reopen": "此链接已被使用或已过期。请从任务栏重新打开 MoonlightWeb。"
     }
 }

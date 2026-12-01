@@ -125,6 +125,7 @@ add_executable(run_tests
     test_multiseat.cpp
     test_session_metrics.cpp
     test_error_reports.cpp
+    test_feedback.cpp
     test_us_scancode.cpp
     test_input_watchdog.cpp
     test_clipboard_sensitivity.cpp
@@ -134,6 +135,8 @@ add_executable(run_tests
     test_edition.cpp
     test_windows_elevation.cpp
     test_detached_process.cpp
+    # A child of the server gets its standard channels and nothing else.
+    test_child_stdio.cpp
     test_autostart_entry.cpp
     test_launch_env.cpp
     test_kms_helper_protocol.cpp
@@ -151,6 +154,8 @@ add_executable(run_tests
     test_ice_mux_ports.cpp
     test_tcp443_guard.cpp
     test_tcp443_probe.cpp
+    test_tcp443_demand.cpp
+    test_allowed_ports.cpp
     test_mux_refuse.cpp
     test_ice_mux_handles.cpp
     test_owner_account.cpp
@@ -169,8 +174,11 @@ add_executable(run_tests
     test_launch_gate.cpp
     test_pairing_chain.cpp
     test_local_channel.cpp
+    test_svcfind.cpp
     test_host_key_vault.cpp
+    test_owner_handoff.cpp
     test_owner_link_wait.cpp
+    test_owner_link_open.cpp
     test_local_request.cpp
     test_quit_server.cpp
     test_quit_signals.cpp
@@ -201,6 +209,10 @@ add_executable(run_tests
     ${_src}/src/network/IceMuxPorts.cpp
     # TCP 443 on the router: when the host asks for it, and what it takes back.
     ${_src}/src/network/Tcp443Guard.cpp
+    # ...only while a browser needs it.
+    ${_src}/src/network/Tcp443Demand.cpp
+    # The owner's list of the ports the router may forward (issue #82).
+    ${_src}/src/network/AllowedPorts.cpp
     # ...and what it learns by dialling, on the loopback.
     ${_src}/src/network/Tcp443Probe.cpp
     # A worker above the server takes the shared sockets out of it.
@@ -233,6 +245,7 @@ add_executable(run_tests
     ${_src}/src/server/GuestProfile.cpp
     # The bench's cap on the host's other uploads: its scripts, built and read.
     ${_src}/src/streaming/HostUploadCap.cpp
+    ${_src}/src/common/ChildStdio.cpp
     # The HID passthrough's hidattach, read and rebuilt into a descriptor.
     ${_src}/src/streaming/HidCollectionsJson.cpp
     # Its wheels kept between two streams, as they travel between processes.
@@ -262,6 +275,8 @@ add_executable(run_tests
     ${_src}/src/server/OwnerProof.cpp
     # The keys those links carry: made on demand, good once, kept in memory.
     ${_src}/src/server/HostKeyVault.cpp
+    # The nonce a browser is given for them, traded on its loopback connection.
+    ${_src}/src/server/OwnerHandoff.cpp
     # The local self-signed cert: its key outlives a restart (clients pin it).
     ${_src}/src/server/CertManager.cpp
     ${_src}/src/server/ConnectionGuard.cpp
@@ -347,6 +362,8 @@ add_executable(run_tests
     # The error reports: what is kept, when it leaves, what it carries.
     ${_src}/src/server/ErrorReports.cpp
     ${_src}/src/server/routes/ErrorRoutes.cpp
+    ${_src}/src/server/Feedback.cpp
+    ${_src}/src/server/routes/FeedbackRoutes.cpp
     # The native host's apps: the launchers found on a PC, and their cards' images.
     ${_src}/src/server/LauncherDetect.cpp
     ${_src}/src/server/HostAppImage.cpp
@@ -446,7 +463,8 @@ find_package(Git REQUIRED)
 set(_juice ${_src}/third_party/libdatachannel/deps/libjuice)
 set(_juice_patches ${_src}/third_party/patches)
 foreach(_juice_patch libjuice-ice-tcp-passive.patch libjuice-udp-long-datagram.patch
-                     libjuice-ice-mux.patch)
+                     libjuice-ice-mux.patch libjuice-no-inherit.patch
+                     libjuice-poll-ipv4-loopback.patch)
     set(_juice_proofs ${_juice_patch})
     if(_juice_patch STREQUAL "libjuice-ice-tcp-passive.patch")
         list(APPEND _juice_proofs libjuice-ice-mux.patch)

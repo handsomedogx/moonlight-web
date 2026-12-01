@@ -253,6 +253,156 @@ Decision evaluate(const Request& req, const Context& ctx);
 /// and sessions have no business on it.
 bool localChannelRoute(const QString& method, const QString& path);
 
+/// One entry of localChannelRoute()'s list.
+struct LocalRoute
+{
+    const char* method;
+    const char* path;
+};
+
+/// The list localChannelRoute() reads, as it is: what a test walks, so that a
+/// route added to it later is covered by every test of the channel's gate.
+QList<LocalRoute> localChannelRoutes();
+
+/// Group attributes a token states, as winnt.h numbers them (checked against
+/// it on Windows, LocalChannel.cpp), so the verdict can be tested everywhere.
+inline constexpr quint32 kGroupEnabled = 0x00000004;  ///< SE_GROUP_ENABLED
+inline constexpr quint32 kGroupDenyOnly = 0x00000010; ///< SE_GROUP_USE_FOR_DENY_ONLY
+/// SECURITY_MANDATORY_MEDIUM_RID: the level of a program a person started.
+inline constexpr quint32 kMediumIntegrity = 0x00002000;
+
+/// Who the local channel lets in, from what its server end read of the caller.
+enum class LocalVerdict
+{
+    Admit,
+    StandardAccount, ///< read, and neither the server's account nor an administrator
+    Sandboxed,       ///< below medium integrity, an AppContainer, or a restricted token
+    Unreadable,      ///< the caller's token could not be read in full
+};
+
+/// The verdict on a caller of the local channel (Windows: what LocalChannel
+/// read of its token). Closed whenever in doubt:
+///   - nothing of the caller read → Unreadable;
+///   - a token below medium integrity, an AppContainer or a restricted one →
+///     Sandboxed, whoever it belongs to: a browser's renderer is the person's
+///     own account and an administrator's too;
+///   - the server's own account (@p serverSid) → Admit;
+///   - for a server that runs as a service (@p service), a member of the
+///     administrators (@p administratorsSid) → Admit, whether the group is
+///     enabled or there for deny only, as UAC leaves it in an administrator's
+///     unelevated programs: an administrator of this PC may already act as
+///     the system. Nobody else.
+/// Every SID here is the text one function writes (LocalChannel's sidText),
+/// compared with itself, never with text from elsewhere.
+LocalVerdict localCallerVerdict(bool service, const QString& serverSid,
+                                const QString& administratorsSid, const LocalCaller& caller);
+
+/// What the local channel answers before any route of it runs.
+enum class LocalGate
+{
+    Pass,      ///< the caller is let in and the route is one of the channel's
+    Forbidden, ///< 403 for any route: the caller is not let in
+    NotFound,  ///< 404: let in, but not a route of the channel
+};
+
+/// The local channel's one gate, in its order: who asks first, then what.
+/// A caller that is not let in is answered 403 whatever it asks, a route of
+/// the channel or not, so nothing about the routes is told to it.
+LocalGate localChannelGate(const QString& method, const QString& path, LocalVerdict verdict);
+
+/// The SID of the system account, as LocalChannel's sidText() writes it.
+inline constexpr char kSystemSid[] = "S-1-5-18";
+
+/// What a client of the local channel read of the server at the other end of
+/// its pipe, before it writes a byte (Windows, LocalChannel's serverIsOurs).
+/// Every field comes from the pipe or from the process it names, never from
+/// anything the server wrote. An empty text is one that could not be read.
+struct ServerFacts
+{
+    QString pipeOwnerSid; ///< the pipe's owner
+    QString tokenUserSid; ///< the server process's account, from its token
+    bool sessionRead = false;
+    quint32 sessionId = 0; ///< the server's session, read from the pipe
+    /// The server's executable, its final path; empty when its process is not
+    /// this account's to open, as a service's is not to a standard account.
+    QString image;
+    QString ownImage; ///< this program's executable, the same way
+    /// This install's folder (this program's, the same file as the server's
+    /// when that one is read) passes checkInstallDir: owned and writable by
+    /// SYSTEM, Administrators and TrustedInstaller alone.
+    bool installDirLocked = false;
+};
+
+/// Whether the server behind a pipe is this install's.
+enum class ServerVerdict
+{
+    Ours,
+    Unreadable,     ///< the pipe's owner, or either executable, could not be read
+    OtherOwner,     ///< the pipe belongs to neither this account, its administrators nor the system
+    OtherProgram,   ///< the server's executable is not this one
+    OtherAccount,   ///< the server runs as neither this account nor the system
+    NotSessionZero, ///< a system server outside session 0: not a service
+    NotLocked,      ///< a system server whose folder someone else may write to
+};
+
+/// The verdict on a server of the local channel. Closed whenever in doubt:
+///   - the pipe's owner unread → Unreadable; neither this account
+///     (@p accountSid), its administrators (@p administratorsSid) nor the
+///     system → OtherOwner;
+///   - this program's executable unread → Unreadable; the server's, when read,
+///     not the same file → OtherProgram;
+///   - the server's token read and this account's: its executable read, and
+///     Ours with the pipe owned by this account or, for a server it started
+///     elevated, its administrators;
+///   - the server's token read and the system's, or not read (a standard
+///     account may open neither a service's token nor its process) with a
+///     pipe the system owns: a service, known from the pipe alone, so the
+///     pipe owned by the system exactly, served from session 0, and this
+///     install's folder locked; else OtherOwner, NotSessionZero or NotLocked;
+///   - otherwise, the server's executable unread → Unreadable; any other
+///     token, or none read without the system as owner → OtherAccount.
+/// An administrators' pipe is never enough to find a service.
+ServerVerdict serverVerdict(const ServerFacts& facts, const QString& accountSid,
+                            const QString& administratorsSid);
+
+/// What a client of the local channel read of the server at the other end of
+/// its Unix socket, before it writes a byte (Linux, macOS). From the file
+/// system and the kernel, never from anything the server wrote; -1 or an
+/// empty text is what could not be read.
+struct UnixServerFacts
+{
+    /// The machine's socket of a service (LocalChannel's machineEndpoint), not
+    /// this account's.
+    bool machine = false;
+    /// The machine's: every folder from / to the socket's root's, the last
+    /// one root's or the service's, none of them a link or writable by group
+    /// or others. This account's: its folder this account's or root's, closed
+    /// to the writes of group and others.
+    bool folderLocked = false;
+    qint64 folderOwner = -1; ///< the socket's folder's owner
+    qint64 socketOwner = -1; ///< -1 too when it is not a socket
+    qint64 peerUid = -1;     ///< the server's account, from the kernel
+    qint64 ownUid = -1;      ///< this process's
+    QString peerExe;         ///< the server's executable (this account's socket)
+    QString ownExe;          ///< this program's, the same way
+};
+
+/// The verdict on a server of a Unix socket. Closed whenever in doubt:
+///   - the socket unread or not one → Unreadable;
+///   - the machine's: its folders locked (else NotLocked), the socket the
+///     folder owner's (else OtherOwner) and the server that account (else
+///     OtherAccount). The folder can only be made by root, so that is the
+///     service's word, as a pipe the system owns is on Windows;
+///   - this account's: the socket this account's or root's (else
+///     OtherOwner), the folder locked (else NotLocked), the server this
+///     account (else OtherAccount), and its executable read and this one
+///     (else Unreadable, OtherProgram).
+ServerVerdict unixServerVerdict(const UnixServerFacts& facts);
+
+/// A short reason for the log and an error message: what is wrong, with no
+/// path, account or process number in it.
+QString serverVerdictText(ServerVerdict verdict);
+
 /// The HTTP status a refused outcome must be answered with, 0 for Allow. Here
 /// rather than at the call site so the status is part of the tested contract.
 int blockStatus(Outcome outcome);

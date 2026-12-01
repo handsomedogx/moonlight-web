@@ -375,7 +375,9 @@ template <typename T> struct ComPtr
 struct Bstr
 {
     BSTR b;
-    Bstr() : b(nullptr) {}
+    Bstr()
+        : b(nullptr)
+    {}
     explicit Bstr(const QString& s)
         : b(SysAllocString(reinterpret_cast<const OLECHAR*>(s.utf16())))
     {}
@@ -465,8 +467,8 @@ bool isCurrentUser(const QString& identity)
     if (!sidSize) return false;
     QByteArray accountSid(static_cast<qsizetype>(sidSize), '\0');
     std::wstring domain(domainSize, L'\0');
-    if (!LookupAccountNameW(nullptr, name.c_str(), accountSid.data(), &sidSize,
-                            domain.data(), &domainSize, &use))
+    if (!LookupAccountNameW(nullptr, name.c_str(), accountSid.data(), &sidSize, domain.data(),
+                            &domainSize, &use))
         return false;
     LPWSTR text = nullptr;
     if (!ConvertSidToStringSidW(accountSid.data(), &text)) return false;
@@ -582,23 +584,24 @@ void refreshLoginItem()
     ComPtr<ITaskDefinition> definition;
     ComPtr<IPrincipal> principal;
     if (FAILED(task->get_Definition(definition.out())) ||
-        FAILED(definition->get_Principal(principal.out()))) return;
+        FAILED(definition->get_Principal(principal.out())))
+        return;
     Bstr user;
     TASK_LOGON_TYPE logon;
     TASK_RUNLEVEL_TYPE level;
-    if (FAILED(principal->get_UserId(&user.b)) ||
-        !isCurrentUser(QString::fromWCharArray(user.b)) ||
+    if (FAILED(principal->get_UserId(&user.b)) || !isCurrentUser(QString::fromWCharArray(user.b)) ||
         FAILED(principal->get_LogonType(&logon)) || logon != TASK_LOGON_INTERACTIVE_TOKEN ||
-        FAILED(principal->get_RunLevel(&level))) return;
+        FAILED(principal->get_RunLevel(&level)))
+        return;
 
     ComPtr<IActionCollection> actions;
     ComPtr<IAction> action;
     ComPtr<IExecAction> exec;
     LONG count = 0;
-    if (FAILED(definition->get_Actions(actions.out())) ||
-        FAILED(actions->get_Count(&count)) || count != 1 ||
-        FAILED(actions->get_Item(1, action.out())) ||
-        FAILED(action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(exec.out())))) return;
+    if (FAILED(definition->get_Actions(actions.out())) || FAILED(actions->get_Count(&count)) ||
+        count != 1 || FAILED(actions->get_Item(1, action.out())) ||
+        FAILED(action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(exec.out()))))
+        return;
     Bstr path;
     if (FAILED(exec->get_Path(&path.b))) return;
     QString oldPath = QString::fromWCharArray(path.b);
@@ -606,15 +609,16 @@ void refreshLoginItem()
         oldPath = oldPath.mid(1, oldPath.size() - 2);
     const QString executable = QCoreApplication::applicationFilePath();
     if (QFileInfo(oldPath).fileName().compare(QFileInfo(executable).fileName(),
-                                              Qt::CaseInsensitive) != 0) return;
-    const bool moved = QDir::cleanPath(QDir::fromNativeSeparators(oldPath)).compare(
-        QDir::cleanPath(executable), Qt::CaseInsensitive) != 0;
+                                              Qt::CaseInsensitive) != 0)
+        return;
+    const bool moved = QDir::cleanPath(QDir::fromNativeSeparators(oldPath))
+                           .compare(QDir::cleanPath(executable), Qt::CaseInsensitive) != 0;
     if (level == TASK_RUNLEVEL_HIGHEST && !moved) return;
     VARIANT_BOOL enabled;
     ComPtr<ITaskSettings> settings;
-    if (FAILED(task->get_Enabled(&enabled)) ||
-        FAILED(definition->get_Settings(settings.out())) ||
-        FAILED(settings->put_Enabled(enabled))) return;
+    if (FAILED(task->get_Enabled(&enabled)) || FAILED(definition->get_Settings(settings.out())) ||
+        FAILED(settings->put_Enabled(enabled)))
+        return;
 
     // Update the existing definition: retain enabled/disabled state, arguments,
     // triggers and custom settings. Never create an item the user removed.
@@ -625,8 +629,9 @@ void refreshLoginItem()
     VariantInit(&none);
     ComPtr<IRegisteredTask> registered;
     if (SUCCEEDED(hr))
-        hr = root->RegisterTaskDefinition(name.b, definition.p, TASK_UPDATE | TASK_IGNORE_REGISTRATION_TRIGGERS,
-                                          none, none, TASK_LOGON_INTERACTIVE_TOKEN, none, registered.out());
+        hr = root->RegisterTaskDefinition(
+            name.b, definition.p, TASK_UPDATE | TASK_IGNORE_REGISTRATION_TRIGGERS, none, none,
+            TASK_LOGON_INTERACTIVE_TOKEN, none, registered.out());
     if (FAILED(hr))
         Logger::warning(QStringLiteral("Autostart: upgrading task %1 failed: %2")
                             .arg(taskName(), hresultText(hr)));

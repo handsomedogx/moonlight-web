@@ -492,7 +492,7 @@
         "gone": "Bu isteğin süresi doldu veya zaten yanıtlandı. Cihaz kendiliğinden yeni bir kod gösterir: onu yeniden tarayın.",
         "notAllowed": "Bu cihazı yalnızca yönetici içeri alabilir.",
         "notAllowedShort": "Bu tarayıcı bu cihazı içeri alamaz. Bu sunucunun yöneticisine başvurun.",
-        "reappairNeeded": "Bu cihaz 0.4.4 sürümünden önce eşleştirildi. Bir TV'yi içeri alabilmek için bu cihazı yeniden eşleştirin.",
+        "reappairNeeded": "Bu cihaz 0.5.0 sürümünden önce eşleştirildi. Bir TV'yi içeri alabilmek için bu cihazı yeniden eşleştirin.",
         "shortHint": "Yönetici değilsiniz: bu TV {{hours}} saatliğine, {{until}} saatine kadar içeri alınacak.",
         "shortHintEarlier": "Bu cihaz oturumu kapatırsa TV daha erken çıkarılır. Yönetici bilgilendirilir ve bu erişimi iptal edebilir.",
         "shortApprove": "{{hours}} saatliğine içeri al"
@@ -801,7 +801,6 @@
         "internet": "İnternet",
         "enableInternet": "İnternet Erişimini Etkinleştir",
         "sharedPortsBox": "Yayınlar için tek bir ortak bağlantı noktası",
-        "tcp443Box": "TCP 443 üzerinden de",
         "sharedPortsRestartWaiting": "Bunu uygulamak için sunucu, çalışan yayın kalmadığında yeniden başlar.",
         "sharedPortsRestarting": "Bunu uygulamak için sunucu yeniden başlatılıyor…",
         "sharedPortsConfirm": "Bunu uygulamak sunucuyu yeniden başlatır. Bu sayfa kendiliğinden yeniden bağlanır; süren bir yayın kesilmez, yeniden başlatma onun bitmesini bekler.",
@@ -948,13 +947,9 @@
         "hostAppImageUnreadable": "Bu görsel okunamadı.",
         "hostAppsSaveFailed": "Kaydedilemedi: {{message}}",
         "debugMode": "Hata ayıklama modu",
-        "debugModeDesc": "Hata ayıklama yapısının seçeneklerini, örneğin video iyileştirme gölgelendirici listesini, gösterir ve her tarayıcının konsolunu sunucunun günlüklerine gönderir: bir sorunun tarayıcı tarafı da indirilen günlüklerde yer alır.",
-        "debugModeOn": "Hata ayıklama modu açık: bundan sonra açılan sayfalar konsollarını gönderir",
+        "debugModeDesc": "Hata ayıklama yapısının seçeneklerini, örneğin video iyileştirme gölgelendirici listesini, gösterir ve bir hata raporunun ihtiyaç duyduğu her şeyi kaydeder: her tarayıcının konsolunun tamamı, günlüklerin normalde atladığı ayrıntılı satırlar ve ağ kitaplıklarının satırları. Günlükler çok daha hızlı büyür.",
+        "debugModeOn": "Hata ayıklama modu açık: bundan sonra açılan sayfalar konsollarının tamamını gönderir",
         "debugModeOff": "Hata ayıklama modu kapalı",
-        "verboseLogs": "Ayrıntılı günlükler",
-        "verboseLogsDesc": "Günlüklerin normalde atladığı ayrıntılı satırları tutar, ağ kitaplıklarınınkileri ekler ve tarayıcıların yayın tanılamalarını yazdırmasını sağlar. Günlükler çok daha hızlı büyür.",
-        "verboseLogsOn": "Ayrıntılı günlükler açık",
-        "verboseLogsOff": "Ayrıntılı günlükler kapalı",
         "setByCommandLine": "Bu çalıştırma için açık: sunucu {{flag}} ile başlatıldı.",
         "logs": "Günlükler",
         "logsDesc": "Her türün en son günlüğü (sunucu, son yayın, tarayıcılar…) tek bir .zip içinde; bir e-postaya veya GitHub sorununa eklemek için. Gizliliğinizi korumak ve günlükleri paylaşmak için güvenli tutmak adına PIN'ler, anahtarlar ve bu örneğe giden bağlantılar önce çıkarılır; IP adresleri, makine ve kullanıcı adları değiştirilir.",
@@ -978,6 +973,22 @@
         "accessPasswordMismatch": "Parolalar eşleşmiyor.",
         "accessPasswordRevoke": "Bu parola ile açılan tüm oturumlar kapatılacak. Devam edilsin mi?",
         "accessPasswordSaved": "Erişim ayarları kaydedildi"
+    },
+    "feedback": {
+        "title": "Geri bildirim",
+        "desc": "MoonlightWeb ekibine neyin çalışıp neyin çalışmadığını söyleyin. Yalnızca moderatörler tarafından okunur.",
+        "open": "Geri bildirim gönder",
+        "dialogTitle": "Geri bildirim gönder",
+        "message": "Mesaj",
+        "email": "E-posta (isteğe bağlı, size yanıt verebilmemiz için)",
+        "includeVersion": "Sürümü ekle ({{details}})",
+        "notice": "Sunucumuz üzerinden MoonlightWeb ekibine gönderilir ve moderatörler tarafından özel bir Discord kanalında okunur. Discord tarafından barındırılır; işlendikten sonra, en geç 12 ay içinde silinir. Silinmesini istemek için e-postamıza yanıt verin veya Discord'da isteyin.",
+        "privacy": "Gizlilik",
+        "send": "Gönder",
+        "sending": "Gönderiliyor…",
+        "sent": "Teşekkürler, mesajınız gönderildi",
+        "rateLimited": "Çok fazla mesaj, bir saat sonra tekrar deneyin",
+        "unavailable": "Geri bildirim şu anda kullanılamıyor"
     },
     "stream": {
         "stop": "Durdur",
@@ -1122,13 +1133,13 @@
         "micUnmute": "Mikrofonumun sesini aç",
         "micDenied": "Mikrofon engellendi: sesinizi göndermek için bu siteye tarayıcıda izin verin.",
         "micError": "Mikrofonunuz açılamadı.",
-        "micUnavailable": "Mikrofon gönderilmiyor: {{why}}.",
         "micStartsOff": "Mikrofon kapalı: konuşmak için 🎤 simgesine tıklayın veya {{combo}} tuşlarına basın.",
         "micDeviceMissing": "Seçilen mikrofon bulunamadı: sistem mikrofonu kullanılıyor.",
         "micOn": "Mikrofon açık",
         "micOff": "Mikrofon kapalı",
         "unmute": "Sesini aç",
         "gamingExitTitle": "Fare oyun modundan çık",
+        "gamingExitShort": "Çık",
         "gamingExitDesc": "fareyi serbest bırak ve tam ekrandan çık",
         "closeOverlay": "Gizle",
         "mouseMode": "Fare modu: {{mode}}",
@@ -1479,5 +1490,8 @@
         "action": "Bana bir kahve ısmarla",
         "hideToggle": "Uygulamada \"Bana bir kahve ısmarla\"yı gizle",
         "tooltip": "MoonlightWeb'i destekle"
+    },
+    "handoff": {
+        "reopen": "Bu bağlantı zaten kullanıldı veya süresi doldu. MoonlightWeb'i görev çubuğundan yeniden açın."
     }
 }

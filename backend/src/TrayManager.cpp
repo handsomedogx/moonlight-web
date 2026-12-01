@@ -19,11 +19,11 @@
 #include "Autostart.h"
 #include "common/Edition.h"
 #include "common/DetachedProcess.h"
+#include "common/OpenInBrowser.h"
 #include "server/HttpServer.h"
 
 #include <QApplication>
 #include <QStyle>
-#include <QDesktopServices>
 #include <QUrl>
 #include <QIcon>
 #include <QFile>
@@ -606,14 +606,15 @@ void TrayManager::openAppPage(const QString& path)
 {
     const QString link = m_RemoteLink ? m_RemoteLink(path) : QString();
     if (!link.isEmpty()) {
-        // Logged without its fragment. The key in there is single-use, but it is
-        // still a credential, and a log file is exactly the place it must not
-        // outlive its one use in.
+        // Logged without its fragment. What rides there, the handoff page's
+        // nonce (server/OwnerHandoff.h), or on macOS the key itself, is
+        // single-use, but it still opens the owner's pages, and a log file is
+        // exactly the place it must not outlive its one use in.
         QUrl logged(link);
         logged.setFragment(QString());
         qInfo() << "[TrayManager] Opening" << (path.isEmpty() ? QStringLiteral("/") : path)
                 << "by the owner's link" << logged.toString();
-        QDesktopServices::openUrl(QUrl(link));
+        mw::openInBrowser(link);
         return;
     }
 
@@ -623,7 +624,7 @@ void TrayManager::openAppPage(const QString& path)
         return;
     }
     qInfo() << "[TrayManager] Opening" << url.toString();
-    QDesktopServices::openUrl(url);
+    mw::openInBrowser(url.toString(QUrl::FullyEncoded));
 }
 
 void TrayManager::onOpen()

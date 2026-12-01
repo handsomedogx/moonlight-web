@@ -855,6 +855,22 @@ static void test_class_per_datagram(void) {
 			printf("  (no IPv%d loopback here: not tried)\n", family);
 			continue;
 		}
+		// Establish the receiver's capability with an ordinary OS send first,
+		// independently of conn_poll_send_shared(). A listener alone does not
+		// prove that a local policy permits traffic or that ancillary classes
+		// can be read on this family.
+		socket_t probe = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		int observed = CLASS_NOTHING;
+		if (probe != INVALID_SOCKET) {
+			if (sendto(probe, "t", 1, 0, (struct sockaddr *)&dst.addr, dst.len) == 1)
+				observed = read_class(receiver, v6);
+			closesocket(probe);
+		}
+		if (observed < 0) {
+			printf("  (IPv%d loopback traffic class unavailable: not tried)\n", family);
+			closesocket(receiver);
+			continue;
+		}
 		printf("  to an IPv%d peer\n", family);
 		// Two agents, each with its own memory of the socket
 		int mine = 0, theirs = 0;

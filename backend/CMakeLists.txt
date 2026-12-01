@@ -283,6 +283,10 @@ mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-ice-mux.patch)
 # gives a PeerConnection's agent such sockets, with ICE credentials of its own.
 mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdatachannel"
                libdatachannel-ice-mux.patch)
+# No socket or pipe of libjuice passes to a process the program starts: created closed at exec,
+# or not inheritable on Windows. Applied last: it touches lines the passive TCP wrote.
+mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-no-inherit.patch)
+mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-poll-ipv4-loopback.patch)
 
 # libdatachannel (WebRTC DataChannel + media). Match the previous .bat flags.
 set(NO_WEBSOCKET ON  CACHE BOOL "" FORCE)
@@ -301,6 +305,9 @@ set(UPNPC_BUILD_STATIC ON  CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_TESTS  OFF CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+# No socket of miniupnpc passes to a process the program starts either. Its sockets are opened
+# when a stream asks the router for a hole, so as a worker starts.
+mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniupnp" miniupnpc-no-inherit.patch)
 add_subdirectory(third_party/miniupnp/miniupnpc miniupnpc-build)
 
 # miniupnpc ships flat headers in include/, but our code includes them as
@@ -339,6 +346,7 @@ add_executable(mw-server
     src/server/Provisioning.cpp
     src/server/ConnectionGuard.cpp
     src/server/HostKeyVault.cpp
+    src/server/OwnerHandoff.cpp
     src/server/HttpServer.cpp
     src/server/ControlChannel.cpp
     src/server/LocalChannel.cpp
@@ -382,6 +390,8 @@ add_executable(mw-server
     src/server/routes/LogRoutes.cpp
     src/server/routes/ErrorRoutes.cpp
     src/server/ErrorReports.cpp
+    src/server/Feedback.cpp
+    src/server/routes/FeedbackRoutes.cpp
     src/server/routes/PairRequestRoutes.cpp
     src/server/routes/LanHttpRoutes.cpp
     src/server/HouseLink.cpp
@@ -402,6 +412,8 @@ add_executable(mw-server
     src/common/RendezvousId.cpp
     src/common/InheritedEnvironment.cpp
     src/common/WindowsElevation.cpp
+    # A child of the server gets its standard channels and nothing else.
+    src/common/ChildStdio.cpp
     # A stop by signal quits as the quit route does (Unix), and no worker starts after it.
     src/common/QuitSignals.cpp
     src/network/RendezvousClient.cpp
@@ -418,6 +430,8 @@ add_executable(mw-server
     src/network/IceMuxTcp.cpp
     src/network/IceMuxPorts.cpp
     src/network/Tcp443Guard.cpp
+    src/network/Tcp443Demand.cpp
+    src/network/AllowedPorts.cpp
     src/network/Tcp443Probe.cpp
     src/network/RouterPortAllocator.cpp
     src/network/StunClient.cpp
@@ -758,6 +772,8 @@ if(WIN32)
                                             # version: the apps' names in Stream audio from
                                             # (AudioApps.cpp, GetFileVersionInfo).
                                             version)
+    # The update installer's Authenticode reads (WinVerifyTrust): Windows only.
+    target_sources(mw-server PRIVATE src/network/Authenticode.cpp)
     # OpenSSL is linked dynamically (import libs) — ship the DLLs next to the exe.
     file(GLOB _mw_ssl_dlls "${_mw_ssl}/lib/${_mw_ssl_arch}/*-3-${_mw_ssl_arch}.dll")
     foreach(_dll ${_mw_ssl_dlls})
@@ -929,8 +945,10 @@ if(MW_BUILD_TESTS)
         MW_INSTALLER_DRIVERS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/installer/drivers")
     target_link_libraries(mw-security-tests PRIVATE Qt6::Core Qt6::Network OpenSSL::Crypto)
     if(WIN32)
-        # DriverPackage.cpp's catalog signer check (CryptQueryObject).
-        target_link_libraries(mw-security-tests PRIVATE Crypt32)
+        # DriverPackage.cpp's catalog signer check (CryptQueryObject), and the
+        # update helper's Authenticode reads (Authenticode.cpp, WinVerifyTrust).
+        target_sources(mw-security-tests PRIVATE src/network/Authenticode.cpp)
+        target_link_libraries(mw-security-tests PRIVATE Crypt32 wintrust)
     endif()
     add_test(NAME security-tnr COMMAND mw-security-tests)
 endif()

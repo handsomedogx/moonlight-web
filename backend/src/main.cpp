@@ -17,7 +17,6 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -50,6 +49,14 @@
 #include <QSysInfo>
 #include <QJsonArray>
 #include <QRandomGenerator>
+#include <QIcon>
+#include <QScopeGuard>
+#include <QStyle>
+#include <QSystemTrayIcon>
+
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 
 // isatty(): the operator CLI prompts for consent only when a human can answer.
 #include <cstdio>
@@ -70,12 +77,15 @@
 #include <utility>
 #include "server/AppSettings.h"
 #include "common/DetachedProcess.h"
+#include "common/OpenInBrowser.h"
 #include "common/PrivilegedPlace.h"
 #include "server/ClientUniqueId.h"
 #include "server/ErrorReports.h"
+#include "server/Feedback.h"
 #include "server/GuestProfile.h"
 #include "server/LogArchive.h"
 #include "server/routes/ErrorRoutes.h"
+#include "server/routes/FeedbackRoutes.h"
 #include "server/routes/LogRoutes.h"
 #include "common/RunFlags.h"
 #include "server/CertManager.h"
@@ -83,12 +93,14 @@
 #include "server/ServerRestart.h"
 #include "server/SharedPortsRestart.h"
 #include "server/HostKeyVault.h"
+#include "server/OwnerHandoff.h"
 #include "server/FirstRunLink.h"
 #include "server/HttpServer.h"
 #include "server/ControlChannel.h"
 #include "server/ControlTunnel.h"
 #include "server/LocalChannel.h"
 #include "server/LocalRequest.h"
+#include "server/OwnerLinkOpen.h"
 #include "server/OwnerLinkWait.h"
 #include "server/QuitServer.h"
 #include "common/QuitSignals.h"
@@ -171,6 +183,7 @@
 #include "network/MdnsAdvertiser.h"
 #include "network/PortIdentity.h"
 #include "network/RendezvousClient.h"
+#include "network/AllowedPorts.h"
 #include "network/RouterPortAllocator.h"
 #include "network/RouterPortPools.h"
 #include "network/Tcp443Probe.h"
@@ -531,22 +544,6 @@ static bool arecordRunning()
     return Provisioning::stepStatus(QStringLiteral("arecord")) == QLatin1String("running");
 }
 
-// Open a URL in the user's default browser. On Linux, QDesktopServices::openUrl
-// routes through the XDG desktop portal, which under Ubuntu's snap-packaged
-// Firefox (the distro default) can pop a blank window that never receives the
-// URL — the bar stays empty. Invoking xdg-open directly (the same path a working
-// .desktop launcher uses) delivers the URL reliably. Other platforms use Qt's
-// opener. Note: a self-signed localhost cert still shows a one-time browser
-// warning the user must accept — that is inherent to self-signed TLS.
-static void openInBrowser(const QString& url)
-{
-#if defined(Q_OS_LINUX)
-    if (mw::startDetached(QStringLiteral("xdg-open"), {url})) return;
-    // xdg-open missing (minimal desktop): fall through to Qt's opener.
-#endif
-    QDesktopServices::openUrl(QUrl(url));
-}
-
 // ── The running server, asked from another process ─────────────────────────
 // A headless install has no admin page within reach: the operator is on SSH,
 // and the browser that will use the server lives on another machine. `--status`
@@ -575,6 +572,14 @@ static QString localChannelEndpoint()
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
 }
 
+// Where a caller looks for the running server, in order: this account's
+// channel, then the machine's one of a service (Linux, macOS).
+static QStringList localChannelEndpoints()
+{
+    return mw::localchannel::callerEndpoints(localChannelEndpoint(), mw::edition::isDevBuild(),
+                                             mw::edition::devFlag());
+}
+
 // One request to the running server: a GET, or a POST when @p postBody is
 // given. @p target is a route, with its query if it has one.
 static LocalReply localRequest(const QString& target, const QByteArray& postBody = QByteArray(),
@@ -589,7 +594,7 @@ static LocalReply localRequest(const QString& target, const QByteArray& postBody
 
     LocalReply out;
     const mw::localchannel::Reply reply =
-        mw::localchannel::request(localChannelEndpoint(), request, timeoutMs, &out.error);
+        mw::localchannel::requestFirst(localChannelEndpoints(), request, timeoutMs, &out.error);
     out.httpStatus = reply.status;
     out.json = QJsonDocument::fromJson(reply.body).object();
     out.ok = reply.status >= 200 && reply.status < 300;
@@ -617,11 +622,24 @@ static quint16 findRunningHttpsPort()
 
 // Ask the running instance to surface the admin page: it redirects an existing
 // browser tab to /admin via the control channel, or opens a fresh tab when no
-// tab is connected. False when it could not be asked, so the caller can fall
-// back to opening the browser itself.
-static bool requestFocusAdmin()
+// tab is connected. Unreachable when it could not be asked, so the caller can
+// fall back to opening the browser itself; OpenHere when the instance has no
+// desktop to start a browser on (a service), so the caller opens the page
+// itself, as the account it runs as.
+enum class FocusAnswer
 {
-    return localRequest(QStringLiteral("/api/local/focus"), QByteArrayLiteral("{}"), 3000).ok;
+    Unreachable,
+    Done,
+    OpenHere,
+};
+
+static FocusAnswer requestFocusAdmin()
+{
+    const LocalReply reply =
+        localRequest(QStringLiteral("/api/local/focus"), QByteArrayLiteral("{}"), 3000);
+    if (!reply.ok) return FocusAnswer::Unreachable;
+    return reply.json.value(QStringLiteral("open_here")).toBool(false) ? FocusAnswer::OpenHere
+                                                                       : FocusAnswer::Done;
 }
 
 // Whether something answers this install's port on this machine, asked the way
@@ -1301,52 +1319,52 @@ static void waitMs(int ms)
 // `moonlightweb --open-link` / `--print-link`: the link this machine's owner
 // opens its pages with, asked of the running instance — the admin page, or the
 // front door of a booth. It carries a key made for it at that moment, good once
-// and for ten minutes. Opened, it goes to the browser and nowhere else; printed,
-// it goes to the terminal that asked. It is never written to a log, and never
-// handed to another program than the browser.
-static int runOwnerLinkCommand(quint16 persistedHttpsPort, bool print)
+// and for ten minutes. Printed, it goes to the terminal that asked. Opened, the
+// browser is given this machine's handoff page instead (open=1), with a nonce
+// made for the account this command runs as, which that page trades for the
+// link (server/OwnerHandoff.h). Neither is ever written to a log.
+//
+// @p fallback: when the owner's link could not be opened, open this machine's
+// admin page without a key instead, once (server/OwnerLinkOpen.h). The
+// installer's last page has nobody to read why nothing opened.
+static int runOwnerLinkCommand(quint16 persistedHttpsPort, bool print, bool fallback)
 {
     QTextStream out(stdout);
-    if (!serverRunning()) {
-        out << notRunningText(persistedHttpsPort);
-        out.flush();
-        return 1;
-    }
-    const bool booth = localRequest(QStringLiteral("/api/auth/status"), QByteArray(), 5000)
-                           .json.value("admin_locked")
-                           .toBool(false);
-    const QString target = QStringLiteral("/api/server/remote-link") +
-                           (booth ? QString() : QStringLiteral("?p=/admin"));
-
-    // The internet link takes a moment to come up after a start: while it is
-    // only "not yet", ask again rather than settle for this machine's address.
-    QString url;
-    for (int attempt = 0; attempt < 30 && url.isEmpty(); ++attempt) {
-        if (attempt > 0) waitMs(700);
+    OwnerLinkOpen::Deps deps;
+    deps.running = [] { return serverRunning(); };
+    deps.booth = [] {
+        return localRequest(QStringLiteral("/api/auth/status"), QByteArray(), 5000)
+            .json.value("admin_locked")
+            .toBool(false);
+    };
+    deps.ask = [](const QString& target) {
         const LocalReply reply = localRequest(target, QByteArray(), 5000);
-        if (!reply.ok) {
-            out << "Failed: "
-                << (reply.error.isEmpty() ? QStringLiteral("HTTP %1").arg(reply.httpStatus)
-                                          : reply.error)
-                << "\n";
-            out.flush();
-            return 1;
-        }
-        url = reply.json.value("url").toString();
-        if (url.isEmpty() && !reply.json.value("pending").toBool(false)) break;
-    }
-    if (url.isEmpty()) {
-        out << "No link could be made.\n";
+        OwnerLinkOpen::Reply r;
+        r.ok = reply.ok;
+        r.httpStatus = reply.httpStatus;
+        r.error = reply.error;
+        r.url = reply.json.value("url").toString();
+        r.pending = reply.json.value("pending").toBool(false);
+        return r;
+    };
+    deps.pause = [](int ms) { waitMs(ms); };
+    deps.open = [](const QString& url) { mw::openInBrowser(url); };
+    deps.say = [&out](const QString& text) {
+        out << text;
         out.flush();
-        return 1;
-    }
-    if (print) {
-        out << url << "\n";
-        out.flush();
-        return 0;
-    }
-    openInBrowser(url);
-    return 0;
+    };
+    deps.log = [](bool warning, const QString& line) {
+        if (warning)
+            Logger::warning(line);
+        else
+            Logger::info(line);
+    };
+    OwnerLinkOpen::Options options;
+    options.print = print;
+    options.fallback = fallback;
+    options.fallbackUrl = OwnerLinkOpen::keylessAdminUrl(persistedHttpsPort);
+    options.notRunningText = notRunningText(persistedHttpsPort);
+    return OwnerLinkOpen::run(deps, options);
 }
 
 // `moonlightweb --wait-link`: returns once the running server knows which link
@@ -1416,7 +1434,7 @@ static int runLocalRequestCommand(const QString& value)
     request.body = body;
     QString why;
     const mw::localchannel::Reply reply =
-        mw::localchannel::request(localChannelEndpoint(), request, 30000, &why);
+        mw::localchannel::requestFirst(localChannelEndpoints(), request, 30000, &why);
     if (reply.status == 0) {
         err << "No answer: " << why << "\n";
         return 1;
@@ -1502,10 +1520,13 @@ static int runTrayClient(QApplication& app, bool ownerHasNoDesktopHere)
     // blocking call is acceptable — and given a short budget so a wedged server
     // cannot freeze the menu. Empty on any failure, which is the same answer as
     // "no internet way in": the entry falls back to this machine's own address.
+    // What it opens is the handoff page (open=1), with a nonce made for the
+    // account this tray runs as (server/OwnerHandoff.h).
     tray.setRemoteLinkProvider([](const QString& path) -> QString {
         // Sent raw: the server accepts one plain path segment and nothing else,
         // so there is never anything here that needs escaping.
-        const QString query = path.isEmpty() ? QString() : QStringLiteral("?p=") + path;
+        const QString query =
+            QStringLiteral("?open=1") + (path.isEmpty() ? QString() : QStringLiteral("&p=") + path);
         const LocalReply reply =
             localRequest(QStringLiteral("/api/server/remote-link") + query, QByteArray(), 2000);
         return reply.ok ? reply.json.value(QStringLiteral("url")).toString() : QString();
@@ -1740,6 +1761,25 @@ static void dropUdpRungsWhenBlocked(QStringList& chain, const QJsonObject& body,
     chain = kept;
 }
 
+// The router's allocator, for what asks for TCP 443 outside main()'s scope.
+// Cleared with it (QPointer).
+static QPointer<RouterPortAllocator> g_RouterPorts443;
+
+// Such a browser (its STUN probe got no answer, and it is planned for the
+// internet, as above) may sit on a network that lets out nothing but TCP 443:
+// its stream is marked (cfg "wants443"), and once it really starts, past every
+// refusal of its launch, the router's 443 is asked for
+// (RouterPortAllocator::need443(), in withSharedPortsAnnounced) and the stream
+// is offered the copy on 443. Both launches that get here come from a
+// signed-in session or an invited player's: POST /api/hosts/:id/start behind
+// the API's session check (HttpServer), the player's join behind its
+// mw_player cookie (ShareRoutes). A yes, never a port. Asks nothing itself.
+static bool streamWants443(const QJsonObject& body, NetClassify::Kind clientKind, bool viaTunnel)
+{
+    if (!body.value(QStringLiteral("udp_blocked")).toBool(false)) return false;
+    return viaTunnel || clientKind == NetClassify::Kind::Public;
+}
+
 // Default ports of a DEV identity (the DEV build, or --dev): see Edition.h.
 using mw::edition::kDevHttpPort;
 using mw::edition::kDevHttpsPort;
@@ -1807,8 +1847,14 @@ static QJsonObject withSharedPortsAnnounced(QJsonObject cfg)
         tcpPorts.append(static_cast<int>(port));
     QJsonObject told{{"ip", announced.publicIp}, {"ports", ports}, {"tcpPorts", tcpPorts}};
     // The router's TCP 443 leads to one of them as well: that one's listener
-    // is reached by the one port some networks let out
-    if (g_Tcp443LeadsTo != 0 && announced.tcpPorts.contains(g_Tcp443LeadsTo))
+    // is reached by the one port some networks let out. Offered to a stream
+    // whose browser said it may need it (streamWants443), and to no other;
+    // for such a stream, which starts now, 443 is asked for (one that is not
+    // held yet serves the stream's next try)
+    if (cfg["wants443"].toBool() && g_RouterPorts443)
+        g_RouterPorts443->need443(mw::tcp443::Asker::Session);
+    if (cfg["wants443"].toBool() && g_Tcp443LeadsTo != 0 &&
+        announced.tcpPorts.contains(g_Tcp443LeadsTo))
         told["tcp443"] = static_cast<int>(g_Tcp443LeadsTo);
     cfg["iceMuxPublic"] = told;
     return cfg;
@@ -1924,6 +1970,81 @@ static QString streamableAudioSource(const QString& requested)
     }
 #endif
     return source;
+}
+
+// The exit code of a launch that started nothing because the channel said no
+// (SVCFIND): another program holds it, or this install's server runs and this
+// account may not ask it.
+static constexpr int kLaunchRefusedExitCode = 3;
+
+// A launch that found this install's server running: surface its admin page
+// (unless an automatic launch asked for none), then stay as its tray when it
+// has no icon on this desktop. @p persistedHttpsPort is what this account's
+// settings remember, the page's address when the server cannot be asked.
+static int surfaceRunningServer(QApplication& app, bool autostart, quint16 persistedHttpsPort,
+                                bool ownerHidden)
+{
+    if (!hasGuiSession()) return 0;
+    if (!autostart) {
+        const QString adminUrl = OwnerLinkOpen::keylessAdminUrl(persistedHttpsPort);
+        // Prefer redirecting an already-open tab (no duplicate). Only when the
+        // running instance can't be reached do we open the admin page here.
+        Logger::info("Asking the running instance to surface the admin page: " + adminUrl);
+        const FocusAnswer focus = requestFocusAdmin();
+        if (focus == FocusAnswer::Unreachable) {
+            Logger::info("Running instance unreachable — opening the admin page directly");
+            mw::openInBrowser(adminUrl);
+        } else if (focus == FocusAnswer::OpenHere) {
+            // The handoff page, for this process's account, as --open-link
+            // opens it; what it opens when no link can be made: the address
+            // without a key.
+            Logger::info("The running instance has no desktop here — opening the page from "
+                         "this session");
+            runOwnerLinkCommand(persistedHttpsPort, false, /*fallback=*/true);
+        }
+    }
+    return runTrayClient(app, ownerHidden);
+}
+
+// A launch that starts nothing, and tells its person why (SVCFIND, F3 and F4):
+// one of two fixed texts, nothing read from the channel in it. On the server's
+// own launch path (@p serverLaunch), with a desktop whose tray takes messages,
+// a notification from an icon that shows nothing else and goes with it; else
+// a line on standard error. Never a box: there is nothing to close. The wait
+// is bounded twice: the notification's time, and a watchdog that ends the
+// process even if the event loop never runs. No lock and no listener are
+// held meanwhile: this runs before either is taken.
+static int refuseLaunch(QApplication& app, mw::localchannel::Refusal refusal, bool serverLaunch)
+{
+    using namespace mw::localchannel;
+    const QString text = refusalText(refusal);
+    const NoticeWay way =
+        refusalNotice(serverLaunch, hasGuiSession(), QSystemTrayIcon::isSystemTrayAvailable(),
+                      QSystemTrayIcon::supportsMessages());
+    Logger::info(
+        QStringLiteral("[LocalChannel] refusal notice: %1")
+            .arg(way == NoticeWay::Tray ? QStringLiteral("tray") : QStringLiteral("stderr")));
+    if (way == NoticeWay::Stderr) {
+        QTextStream(stderr) << text << "\n";
+        return kLaunchRefusedExitCode;
+    }
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kNoticeCapMs));
+        std::_Exit(kLaunchRefusedExitCode);
+    }).detach();
+    QIcon icon = TrayManager::loadAppIcon();
+    if (icon.isNull()) icon = QApplication::style()->standardIcon(QStyle::SP_MessageBoxWarning);
+    QSystemTrayIcon tray(icon);
+    tray.setToolTip(mw::edition::displayName());
+    tray.show();
+    QEventLoop loop;
+    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &loop, &QEventLoop::quit);
+    QTimer::singleShot(kNoticeShowMs, &loop, &QEventLoop::quit);
+    tray.showMessage(mw::edition::displayName(), text, QSystemTrayIcon::Warning, kNoticeShowMs);
+    loop.exec();
+    tray.hide();
+    Q_UNUSED(app);
+    return kLaunchRefusedExitCode;
 }
 
 int main(int argc, char* argv[])
@@ -2071,8 +2192,9 @@ int main(int argc, char* argv[])
         QString workerDataDir;
         QString workerLogReader;
         bool probe = false, worker = false, transient = false, vdisplay = false, vhid = false;
-        bool service = false;
+        bool service = false, openLink = false;
         for (int i = 1; i < argc; ++i) {
+            if (qstrcmp(argv[i], "--open-link") == 0) openLink = true;
             // --log <path> and --log=<path>, the two spellings QCommandLineParser
             // accepts; read here so the very first line lands in the right file.
             if (qstrcmp(argv[i], "--log") == 0 && i + 1 < argc)
@@ -2161,6 +2283,15 @@ int main(int argc, char* argv[])
         } else if (vhid) {
             // The HID driver's install, the same way.
             Logger::instance()->setLogFile(logDir + QStringLiteral("/moonlightweb-vhid.log"));
+        } else if (openLink) {
+            // Run by the installer's last page, with nobody to read what it
+            // prints: why it opened what it opened goes here (OwnerLinkOpen.h),
+            // the cause alone, never a link. Its own file, as moonlightweb.log
+            // is the server's, where a run of its own read as a start. Qt's own
+            // lines can carry the page it failed to hand over, nonce included:
+            // they go through OwnerLinkOpen::qtLineForLog before this file.
+            qInstallMessageHandler(OwnerLinkOpen::qtMessageHandler);
+            Logger::instance()->setLogFile(logDir + QStringLiteral("/moonlightweb-openlink.log"));
         } else if (!transient) {
             Logger::instance()->setLogFile(logDir + QStringLiteral("/moonlightweb.log"));
         }
@@ -2695,7 +2826,12 @@ int main(int argc, char* argv[])
     if (parser.isSet(enableInternetOption))
         return runEnableInternetCommand(targetHttpsPort(), parser.isSet(yesOption));
     if (parser.isSet(openLinkOption) || parser.isSet(printLinkOption))
-        return runOwnerLinkCommand(targetHttpsPort(), parser.isSet(printLinkOption));
+        // The keyless page instead of nothing, for a person who clicked to
+        // open the admin page: never for a printed link, an isolated --dev
+        // instance or an automatic launch, where nobody asked for a page.
+        return runOwnerLinkCommand(targetHttpsPort(), parser.isSet(printLinkOption),
+                                   !parser.isSet(printLinkOption) && !parser.isSet(devOption) &&
+                                       !parser.isSet(autostartOption));
     if (parser.isSet(waitLinkOption)) return runWaitLinkCommand();
     if (parser.isSet(localRequestOption))
         return runLocalRequestCommand(parser.value(localRequestOption));
@@ -2715,9 +2851,8 @@ int main(int argc, char* argv[])
     appSettings.seedDocumentedDefaults(); // write documented file-only keys if absent
     appSettings.migrateHostApps();        // the betas' gamescope_apps → host_apps
 
-    // The admin page's diagnostic boxes, on top of this run's flags.
+    // The admin page's diagnostic box, on top of this run's flags.
     mw::run::setDebugSetting(appSettings.debugMode());
-    mw::run::setVerboseSetting(appSettings.verboseLogs());
     mw::run::applyVerboseLogging();
     if (mw::run::debug())
         Logger::info(mw::run::debugFromCli() ? "Debug mode on (--debug)"
@@ -2736,7 +2871,45 @@ int main(int argc, char* argv[])
             Logger::info(QStringLiteral("[System] The server this one replaces has exited"));
         else
             Logger::info(QStringLiteral("[System] No earlier server to wait for, or it did not "
-                                        "exit in 20 s: starting all the same"));
+                                        "exit in 20 s: asking the channel"));
+    }
+
+    // ── This install's server, asked before any lock (SVCFIND) ──────────────
+    // A service keeps its lock in its own profile, out of this account's
+    // sight; its channel is the machine's. So the channel is asked first, and
+    // only "nothing listens" lets this launch go on to start a server. A
+    // server proved to be this install's is never doubled, whatever comes
+    // after; anything else holding the name starts nothing either. A restart
+    // (--after-pid) asks too, once the server it replaces is gone: anybody
+    // may pass that flag. A service that finds the name held goes on, and
+    // tries for its channel again later (Server::listenKeepTrying).
+    {
+        using namespace mw::localchannel;
+        const bool serviceLaunch = !qEnvironmentVariableIsEmpty("MW_SERVICE");
+        const bool restart = parser.isSet(afterPidOption);
+        const Probe found = probe(localChannelEndpoints());
+        if (found.outcome == ProbeOutcome::Found)
+            Logger::info(QStringLiteral("[LocalChannel] this install's server already runs%1")
+                             .arg(found.service ? QStringLiteral(", as a service") : QString()));
+        const LaunchDecision decision = launchDecision(found, serviceLaunch, restart);
+        switch (decision.step) {
+        case LaunchStep::Start: break;
+        case LaunchStep::Stop:
+            Logger::warning(
+                QStringLiteral("[LocalChannel] this install's server already runs: not started"));
+            return kLaunchRefusedExitCode;
+        case LaunchStep::Surface:
+            return surfaceRunningServer(app, parser.isSet(autostartOption),
+                                        appSettings.httpsPort(mw::edition::defaultHttpsPort()),
+                                        found.service);
+        case LaunchStep::Refuse:
+            if (decision.refusal == Refusal::Refused)
+                Logger::warning(QStringLiteral("[LocalChannel] a program that is not this "
+                                               "install's server holds its channel: not started "
+                                               "(%1)")
+                                    .arg(refusedProbeReason(found)));
+            return refuseLaunch(app, decision.refusal, !restart);
+        }
     }
 
     // ── Single instance ──────────────────────────────────────────────────────
@@ -2753,20 +2926,6 @@ int main(int argc, char* argv[])
     // installed application, and a second launch has to surface the first.
     if (!mw::edition::devFlag() && !instanceLock.tryLock(100)) {
         Logger::info("Another instance is already running");
-        if (!hasGuiSession()) return 0;
-        if (!parser.isSet(autostartOption)) {
-            quint16 p = appSettings.httpsPort(
-                mw::edition::defaultHttpsPort()); // running instance persisted its port
-            const QString base = p == 443 ? QStringLiteral("https://localhost")
-                                          : QStringLiteral("https://localhost:%1").arg(p);
-            // Prefer redirecting an already-open tab (no duplicate). Only when the
-            // running instance can't be reached do we open the admin page here.
-            Logger::info("Asking the running instance to surface the admin page: " + base);
-            if (!requestFocusAdmin()) {
-                Logger::info("Running instance unreachable — opening the admin page directly");
-                openInBrowser(base + QStringLiteral("/admin"));
-            }
-        }
         // The server we just found may be a service with no desktop to draw on
         // (Windows session 0, systemd). Then this process stays as its tray.
 #ifdef Q_OS_WIN
@@ -2774,10 +2933,68 @@ int main(int argc, char* argv[])
 #else
         const bool ownerHidden = false;
 #endif
-        return runTrayClient(app, ownerHidden);
+        return surfaceRunningServer(app, parser.isSet(autostartOption),
+                                    appSettings.httpsPort(mw::edition::defaultHttpsPort()),
+                                    ownerHidden);
+    }
+
+    // ── The local channel, opened now (SVCFIND) ──────────────────────────────
+    // Before anything else of the server, so that a launch at the same moment
+    // (the login item beside a service at logon) finds this server rather than
+    // nothing. Until every route it may ask for exists, it answers through the
+    // same gate, 503 "starting" to whoever is let in (earlyReply), on its own
+    // thread: this one turns no event loop until the server runs. It is
+    // closed on every way out of here, a start that fails included: its
+    // owners go out of scope.
+    auto localChannelRoute = std::make_shared<mw::localchannel::Server::Handler>();
+    mw::localchannel::Server localChannel;
+    mw::localchannel::Server machineChannel;
+    localChannel.holdUntilRouted();
+    machineChannel.holdUntilRouted();
+    {
+        const mw::localchannel::Server::Handler handler =
+            [localChannelRoute](const mw::localchannel::Request& request,
+                                mw::localchannel::Server::Respond respond) {
+                if (*localChannelRoute) {
+                    (*localChannelRoute)(request, std::move(respond));
+                    return;
+                }
+                respond(mw::localchannel::earlyReply(request));
+            };
+        // Its own account alone, unless it runs as a service: nobody signs in
+        // with a service's account, and the tray icon that stands for it runs
+        // in the session of whoever is at the PC.
+        const bool serviceVar = !qEnvironmentVariableIsEmpty("MW_SERVICE");
+        const mw::localchannel::Audience audience =
+            mw::localchannel::audienceFor(serviceVar, mw::localchannel::runsInSessionZero());
+        QString why;
+        if (localChannel.listenKeepTrying(localChannelEndpoint(), handler, &why, audience))
+            Logger::info(QStringLiteral("[LocalChannel] open"));
+        else if (!localChannel.isRetrying())
+            Logger::error(QStringLiteral("[LocalChannel] not open: %1").arg(why));
+        // Linux, macOS: a service's account is not the desktop's, and its own
+        // socket is out of their reach; the machine's one is where they ask.
+        const QString machine =
+            mw::localchannel::machineEndpoint(mw::edition::isDevBuild(), mw::edition::devFlag());
+        if (serviceVar && !machine.isEmpty()) {
+            if (machineChannel.listenKeepTrying(machine, handler, &why,
+                                                mw::localchannel::Audience::SignedIn))
+                Logger::info(QStringLiteral("[LocalChannel] the machine's channel open"));
+            else if (!machineChannel.isRetrying())
+                Logger::error(
+                    QStringLiteral("[LocalChannel] the machine's channel not open: %1").arg(why));
+        }
     }
 
     HttpServer server(httpPort);
+    // The channel's route to this server goes before the server does: from
+    // then on, until the channel closes, it answers as it did while starting.
+    const auto localChannelUnroute =
+        qScopeGuard([localChannelRoute, &localChannel, &machineChannel]() {
+            localChannel.holdUntilRouted();
+            machineChannel.holdUntilRouted();
+            *localChannelRoute = {};
+        });
 
     // Pass domain and cert settings to HttpServer so loadCert() can find
     // the correct certificate by CN matching (or load from env var / file).
@@ -3693,6 +3910,44 @@ int main(int argc, char* argv[])
                                  .arg(base)
                                  .arg(base + mw::routerports::kMediaPortCount - 1);
     }
+    // The ports the router may forward, when the owner lists them
+    // (settings.json router_ports_allowed, network/AllowedPorts.h): read once,
+    // here, before anything asks a router or binds a shared port, against the
+    // ports this server really listens on. Refused whole on any doubt, said
+    // once with the rule it breaks; never mended.
+    {
+        using mw::routerports::Forbidden;
+        const QList<Forbidden> local = {
+            {httpPort, httpPort, QStringLiteral("this server's HTTP port")},
+            {httpsPort, httpsPort, QStringLiteral("this server's HTTPS port")},
+            {signalingPort, static_cast<quint16>(qMin(65535, signalingPort + 2)),
+             QStringLiteral("this server's signaling ports")},
+            {kSlotPlan.extraBase,
+             static_cast<quint16>(qMin(65535, kSlotPlan.extraBase + 2 * kSlotPlan.maxSlots - 1)),
+             QStringLiteral("this server's signaling ports")},
+        };
+        const mw::routerports::AllowedPorts allowed = mw::routerports::parseAllowedPorts(
+            appSettings.readAll().value(QLatin1String(mw::routerports::kAllowedKey)), local);
+        mw::routerports::setAllowedPorts(allowed);
+        if (allowed.state == mw::routerports::AllowedPorts::State::Invalid)
+            qWarning().noquote() << "[Ports]" << allowed.why
+                                 << "— the whole list is refused: nothing is asked of the router "
+                                    "until it is mended";
+        else if (allowed.valid())
+            qInfo().noquote() << "[Ports] The router may forward only the ports of"
+                              << mw::routerports::kAllowedKey << "(" << allowed.ports().size()
+                              << "ports); TCP 443 is never asked for";
+        // What an earlier list gave, which the settings still remember: this
+        // host's to take back from the router (RouterHoles' allowed())
+        QSet<uint16_t> remembered;
+        for (const quint16 p : appSettings.rememberedTunnelPorts())
+            remembered.insert(p);
+        for (const auto& slotPort : appSettings.rememberedMediaPorts())
+            remembered.insert(slotPort.second);
+        for (const int which : {RouterPortCore::kMuxStandard, RouterPortCore::kMuxBlock})
+            if (const quint16 p = appSettings.rememberedMuxPort(which)) remembered.insert(p);
+        mw::routerports::setRememberedForRemoval(remembered);
+    }
 
     InternetAccessManager internetAccess(&appSettings);
     // What dials for the guard of TCP 443 (network/Tcp443Guard): it knows a
@@ -3710,6 +3965,13 @@ int main(int argc, char* argv[])
     routerPorts.setTcp443(&tcp443Probe, [&internetAccess]() { return internetAccess.publicIp(); });
     QObject::connect(&routerPorts, &RouterPortAllocator::tcp443Changed, &app,
                      [](quint16 leadsTo) { g_Tcp443LeadsTo = leadsTo; });
+    // Asked for only when a browser needs it: a stream whose browser's STUN
+    // probe got no answer (dropUdpRungsWhenBlocked), the tunnel's browser
+    // (ControlTunnel); kept while one is on it, a stream included.
+    g_RouterPorts443 = &routerPorts;
+    StreamWorkerHost::setOn443([](bool arrived) {
+        if (g_RouterPorts443) g_RouterPorts443->peer443(arrived);
+    });
     // The one UPnP discovery of the process: Internet Access reads the
     // gateway from the allocator rather than looking for it a second time.
     internetAccess.setRouterPorts(&routerPorts);
@@ -3785,7 +4047,7 @@ int main(int argc, char* argv[])
             IceMux::setShared(&g_IceMux);
             routerPorts.setStreamMux([&g_IceMux](uint16_t port) { return g_IceMux.holds(port); });
             muxRouter.attach(&muxPorts);
-            // On by default since 0.4.4: said once, with the port and the way
+            // On by default since 0.5.0: said once, with the port and the way
             // to turn it off.
             qInfo().noquote() << QStringLiteral(
                                      "[IceMux] on: streams share UDP port %1; \"ice_udp_mux\": "
@@ -3877,7 +4139,7 @@ int main(int argc, char* argv[])
         names.user = qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER"));
         return names;
     };
-    // Error reports (0.4.4): the error lines of a stream that went wrong, sent
+    // Error reports (0.5.0): the error lines of a stream that went wrong, sent
     // once it has ended, scrubbed as the archive is. Same switch and same rule
     // as the census above — see ErrorReports.h for what leaves and when.
     // The archive's names, plus what leaves without anyone reading it first:
@@ -3902,6 +4164,12 @@ int main(int argc, char* argv[])
     ErrorReports errorReports(QCoreApplication::applicationVersion(),
                               appSettings.errorReportsAllowed(), reportNames);
     errorReports.attach(Logger::instance());
+
+    // "Send feedback" (server settings): the owner's message to the moderators,
+    // through our relay on the rendezvous' host. Nothing leaves until the owner
+    // presses Send; see Feedback.h for what leaves then.
+    Feedback feedback(QCoreApplication::applicationVersion(), mw::edition::isDev());
+
     QObject::connect(&sessionMetrics, &SessionMetrics::sessionEnded, &errorReports,
                      &ErrorReports::streamEnded);
     QObject::connect(&sessionMetrics, &SessionMetrics::sessionFailed, &errorReports,
@@ -5235,6 +5503,7 @@ int main(int argc, char* argv[])
             }
         }
         dropUdpRungsWhenBlocked(transportChain, body, clientKind, req.viaTunnel);
+        const bool wants443 = streamWants443(body, clientKind, req.viaTunnel);
         // A TV on plain HTTP (issue #42): its page has no WebCodecs, so the
         // picture goes to a <video> element, and its input travels on that
         // stream's data channel. Never the WebSocket relay, which would carry
@@ -5781,6 +6050,7 @@ int main(int argc, char* argv[])
             for (const QString& m : transportChain)
                 chainArr.append(m);
             cfg["transportChain"] = chainArr;
+            cfg["wants443"] = wants443;
             cfg["transportIndex"] = reqTransportIndex;
 
             auto* worker = new StreamWorkerHost(qApp);
@@ -7479,7 +7749,7 @@ int main(int argc, char* argv[])
     // handover for the same reason, and hands it to the application there.
     //
     // Not gated on the line being up at this instant, deliberately, and this is
-    // where it differs from remoteAdminLink() further down. That link is spent
+    // where it differs from remoteLink() further down. That link is spent
     // the moment it is used, so handing out one that cannot work loses it. An
     // invitation is opened later — tonight, tomorrow — and refusing to mint one
     // over a thirty-second blip would be absurd. The board says when the machine
@@ -7760,6 +8030,8 @@ int main(int argc, char* argv[])
         if (req.viaTunnel) chain.removeAll(QStringLiteral("wss"));
         dropUdpRungsWhenBlocked(chain, QJsonDocument::fromJson(req.body).object(),
                                 streamClientKind(req), req.viaTunnel);
+        const bool wants443 = streamWants443(QJsonDocument::fromJson(req.body).object(),
+                                             streamClientKind(req), req.viaTunnel);
         if (chain.isEmpty()) {
             respond(HttpResponse::error(502, "No usable transport"));
             return;
@@ -8014,6 +8286,7 @@ int main(int argc, char* argv[])
         for (const QString& m : chain)
             chainArr.append(m);
         cfg["transportChain"] = chainArr;
+        cfg["wants443"] = wants443;
         cfg["transportIndex"] = transportIndex;
 
         // The guests' shared feed (plan « flux commun des invités »): on this
@@ -8434,6 +8707,8 @@ int main(int argc, char* argv[])
     // The names the archive replaces (LogScrubber): the hosts, this PC, the
     // instance and the account the server runs as (scrubNames, above).
     registerLogRoutes(server, logArchive, scrubNames);
+    // The owner's "Send feedback" (Feedback.h).
+    registerFeedbackRoutes(server, feedback);
     // A page's error lines at a stream's end; a guest's by its slot's cookie.
     registerErrorRoutes(server, errorReports, [&shareManager](const HttpRequest& req) {
         return shareManager.slotForCookie(
@@ -8458,6 +8733,27 @@ int main(int argc, char* argv[])
 
         quint16 activeHttp = server.httpPort();
         if (appSettings.httpPort(0) != activeHttp) appSettings.setHttpPort(activeHttp);
+
+        // A port taken in place of the one asked for may be one of the
+        // owner's list of router ports (router_ports_allowed): the list is
+        // refused from here on, as it would have been at the start. No hole
+        // already held can lead to this listener: a TCP forward of X to X
+        // exists only while the mux holds X, and then HTTPS cannot bind X.
+        const mw::routerports::AllowedPorts& allowed = mw::routerports::allowedPorts();
+        for (const quint16 active : {activeHttp, activeHttps}) {
+            if (active == 0 || !allowed.contains(active)) continue;
+            mw::routerports::AllowedPorts refused;
+            refused.state = mw::routerports::AllowedPorts::State::Invalid;
+            refused.why = QStringLiteral("%1: %2 is this server's own port, taken in place of the "
+                                         "one asked for")
+                              .arg(QLatin1String(mw::routerports::kAllowedKey))
+                              .arg(active);
+            mw::routerports::setAllowedPorts(refused);
+            qWarning().noquote() << "[Ports]" << refused.why
+                                 << "— the whole list is refused: nothing more is asked of the "
+                                    "router until it is mended";
+            break;
+        }
     }
 
     // Tell the manager which ports the server actually listens on, so its
@@ -8678,35 +8974,83 @@ int main(int argc, char* argv[])
     // Empty whenever any part is missing or the internet is not an option here,
     // because a link that cannot work is worse than no link: it is single-use
     // and the user would have spent it. Every caller falls back to loopback.
-    auto remoteLink = [&, remoteReady](const QString& path) -> QString {
-        if (!remoteReady()) return {};
+    //
+    // The target alone, without its key: the link is OwnerHandoff::linkWith()
+    // of it and of a key made at that moment.
+    using MaybeTarget = std::optional<OwnerHandoff::Target>;
+    auto remoteTarget = [&, remoteReady](const QString& path) -> MaybeTarget {
+        if (!remoteReady()) return std::nullopt;
         const QString entry = rendezvous.entryUrl();
-        if (entry.isEmpty()) return {};
+        if (entry.isEmpty()) return std::nullopt;
+        return OwnerHandoff::Target{entry,
+                                    path.isEmpty() ? QString() : QStringLiteral("&p=") + path};
+    };
+    auto remoteLink = [&hostKeys, remoteTarget](const QString& path) -> QString {
+        const std::optional<OwnerHandoff::Target> target = remoteTarget(path);
         // Made here, for this link, once every other reason to hand out none
         // has been ruled out: a key waits ten minutes for the click it was
         // made for, and is in no file.
-        const QString key = hostKeys.mint();
-        return entry + QStringLiteral("#k=") + QString::fromLatin1(QUrl::toPercentEncoding(key)) +
-               (path.isEmpty() ? QString() : QStringLiteral("&p=") + path);
-    };
-    auto remoteAdminLink = [remoteLink]() -> QString {
-        return remoteLink(QStringLiteral("/admin"));
+        return target ? OwnerHandoff::linkWith(*target, hostKeys.mint()) : QString();
     };
 
     // The same page under this machine's own address, with a key of its own:
     // what an entry point opens when the internet link would not work. The key
     // is what tells the page it was opened by this machine's owner, here.
-    auto localLink = [&hostKeys, entryUrl](const QString& path) -> QString {
-        return entryUrl(path) + QStringLiteral("#k=") +
-               QString::fromLatin1(QUrl::toPercentEncoding(hostKeys.mint()));
+    auto localTarget = [entryUrl](const QString& path) -> OwnerHandoff::Target {
+        return OwnerHandoff::Target{entryUrl(path), QString()};
     };
-    // The link an entry point opens: the internet one when there is one that
+    auto localLink = [&hostKeys, localTarget](const QString& path) -> QString {
+        return OwnerHandoff::linkWith(localTarget(path), hostKeys.mint());
+    };
+    // The link an entry point opens is the internet one when there is one that
     // works, this machine's own otherwise. Each carries a key made for it, so
     // it is asked for at the click and never kept: not in a file, not in a
     // shortcut, not in a log.
-    auto ownerLink = [remoteLink, localLink](const QString& path) -> QString {
-        const QString remote = remoteLink(path);
-        return remote.isEmpty() ? localLink(path) : remote;
+
+    // What a browser this machine starts is given for the owner's link: this
+    // machine's handoff page, with a nonce made for that link's target and for
+    // @p account, the account the browser runs as (server/OwnerHandoff.h). The
+    // page trades the nonce for the link on its own loopback connection,
+    // POST /api/auth/owner-handoff, answered here.
+    //
+    // Empty when no page can be made for that account (never root, never one
+    // of the system's own) or no listener is up: the caller then opens what it
+    // opened when no link could be made, this machine's address without a key.
+    // On macOS a browser is given its link with no command line
+    // (OpenInBrowser.h), and it is the owner's link itself.
+    OwnerHandoff ownerHandoff;
+    server.setOwnerHandoffTrade([&ownerHandoff, &hostKeys](const HttpRequest& req, bool direct) {
+        return ownerHandoff.answer(
+            req, direct, [&req]() { return OwnerHandoff::connectionAccount(req); },
+            [&hostKeys]() { return hostKeys.mint(); });
+    });
+    auto openTarget = [&server, &ownerHandoff, &hostKeys,
+                       localTarget](const std::optional<OwnerHandoff::Target>& remote,
+                                    const QString& path, const MachineAccount& account) -> QString {
+        const OwnerHandoff::Target target = remote ? *remote : localTarget(path);
+#if defined(Q_OS_MACOS)
+        Q_UNUSED(ownerHandoff);
+        Q_UNUSED(server);
+        Q_UNUSED(account);
+        return OwnerHandoff::linkWith(target, hostKeys.mint());
+#else
+        Q_UNUSED(hostKeys);
+        const quint16 httpPort = server.activeHttpPort();
+        const quint16 httpsPort = server.activeHttpsPort();
+        if (httpPort == 0 && httpsPort == 0) return {};
+        const QString nonce = ownerHandoff.issue(target, account);
+        if (nonce.isEmpty()) {
+            Logger::warning(QStringLiteral("[OwnerHandoff] No page is made for the account that "
+                                           "asked: what opens is this machine's address, "
+                                           "without a key"));
+            return {};
+        }
+        return OwnerHandoff::pageUrl(httpPort, httpsPort, nonce);
+#endif
+    };
+    auto openLink = [openTarget, remoteTarget](const QString& path,
+                                               const MachineAccount& account) -> QString {
+        return openTarget(remoteTarget(path), path, account);
     };
 
     // An empty link that is only "not yet": the internet way in is wanted, but
@@ -8745,8 +9089,14 @@ int main(int argc, char* argv[])
     // `?probe=1` asks that one thing and no link: the answer is `pending` alone,
     // and no key is made, for a caller that is still waiting (--wait-link) and
     // will ask for the link itself when it is opened.
+    //
+    // `?open=1` asks for what a browser is given instead (openTarget): the
+    // handoff page, with a nonce made for the account of the program that asks,
+    // read from the local channel. Asked over that channel and nowhere else:
+    // the tray client and --open-link, which start the browser themselves.
     server.router()->get("/api/server/remote-link", [remoteLink, remoteReady, remoteLinkPending,
-                                                     localLink](const HttpRequest& req) {
+                                                     localLink, remoteTarget,
+                                                     openTarget](const HttpRequest& req) {
         if (!req.isHostMachine)
             return HttpResponse::error(403, "Only available to the host "
                                             "machine");
@@ -8756,10 +9106,24 @@ int main(int argc, char* argv[])
             resp.headers["Cache-Control"] = "no-store";
             return resp;
         }
+        const bool open = req.queryParams.value(QStringLiteral("open")) == QLatin1String("1");
+        if (open && !req.localChannel)
+            return HttpResponse::error(403, "Only asked by a program of this machine");
         const QString path = req.queryParams.value(QStringLiteral("p"));
         static const QRegularExpression shape(QStringLiteral("^/[A-Za-z0-9_-]{1,32}$"));
         if (!path.isEmpty() && !shape.match(path).hasMatch())
             return HttpResponse::error(400, "Bad page");
+        if (open) {
+            const std::optional<OwnerHandoff::Target> remote = remoteTarget(path);
+            const bool pending = !remote && remoteLinkPending();
+            const QString url =
+                pending ? QString()
+                        : openTarget(remote, path, OwnerHandoff::accountOf(req.localCaller));
+            HttpResponse resp = HttpResponse::json(
+                QJsonObject{{QStringLiteral("url"), url}, {QStringLiteral("pending"), pending}});
+            resp.headers["Cache-Control"] = "no-store";
+            return resp;
+        }
         const QString remote = remoteLink(path);
         const bool pending = remote.isEmpty() && remoteLinkPending();
         const QString url = !remote.isEmpty() ? remote : pending ? QString() : localLink(path);
@@ -8866,19 +9230,28 @@ int main(int argc, char* argv[])
 
     server.router()->post(
         "/api/local/focus",
-        [&controlChannel, ownerLink, adminLocked](const HttpRequest& req) -> HttpResponse {
+        [&controlChannel, openLink, entryUrl, adminLocked](const HttpRequest& req) -> HttpResponse {
             // Loopback only: this is the private IPC surface a second local
             // launch uses, never something a remote peer should trigger.
             if (!req.isLocal && !(req.adminLocked && req.isHostMachine))
                 return HttpResponse::error(403, "local only");
             QJsonObject obj;
+            const QString path = adminLocked ? QString() : QStringLiteral("/admin");
+            const MachineAccount self = OwnerHandoff::thisProcess();
             if (controlChannel.hasClients()) {
                 controlChannel.broadcastFocusAdmin();
                 obj["delivered"] = true;
+            } else if (!hasGuiSession() || !OwnerHandoff::mayOpenFor(self)) {
+                // A browser this server started would run as its account, and
+                // a service's is nobody's desktop. The program that asked runs
+                // on one: it opens the page itself, as its own account.
+                obj["delivered"] = false;
+                obj["open_here"] = true;
             } else {
-                // With a key: the page that opens is this
-                // machine's owner's.
-                openInBrowser(ownerLink(adminLocked ? QString() : QStringLiteral("/admin")));
+                // The handoff page, for this server's own account: the page
+                // that opens is this machine's owner's.
+                const QString url = openLink(path, self);
+                mw::openInBrowser(url.isEmpty() ? entryUrl(path) : url);
                 obj["delivered"] = false;
             }
             return HttpResponse::json(obj, 200);
@@ -9056,10 +9429,13 @@ int main(int argc, char* argv[])
     // The desktop session gets its tray from runTrayClient() instead.
     TrayManager trayManager(&server);
     trayManager.setUrlProvider([entryUrl](const QString& path) { return QUrl(entryUrl(path)); });
-    // A click opens the owner's link: the internet one, or this machine's own
-    // address with its key. The plain address above is what is written down
-    // (the log line at start-up), and what is left if no link could be made.
-    trayManager.setRemoteLinkProvider(ownerLink);
+    // A click opens the owner's link, the internet one or this machine's own
+    // address with its key, by way of the handoff page and a nonce made for the
+    // account this server runs as, which the browser it starts runs as. The
+    // plain address above is what is written down (the log line at start-up),
+    // and what is left if no link could be made.
+    trayManager.setRemoteLinkProvider(
+        [openLink](const QString& path) { return openLink(path, OwnerHandoff::thisProcess()); });
     trayManager.setActivityProvider(streamActivity);
     trayManager.setDisconnectHandler(
         [disconnectStream](const QString& id) { return disconnectStream(id) > 0; });
@@ -9138,18 +9514,23 @@ int main(int argc, char* argv[])
         QTimer* opener = new QTimer(&app);
         opener->setInterval(400);
         QObject::connect(opener, &QTimer::timeout, &app, [=]() {
-            const QString link = wantRemote ? remoteAdminLink() : QString();
-            if (link.isEmpty() && --(*attemptsLeft) > 0) return;
+            const std::optional<OwnerHandoff::Target> remote =
+                wantRemote ? remoteTarget(path) : std::nullopt;
+            if (!remote && --(*attemptsLeft) > 0) return;
             opener->stop();
             opener->deleteLater();
             QString url =
                 wizardOnHttp ? FirstRunLink::wizardUrl(plainServer->activeHttpPort()) : QString();
-            if (url.isEmpty()) url = link.isEmpty() ? localLink(path) : link;
-            // Without its fragment: that is where the host key rides.
+            // The handoff page, for the account this process runs as, which the
+            // browser it starts runs as; with none to be made, this machine's
+            // address without a key.
+            if (url.isEmpty()) url = openTarget(remote, path, OwnerHandoff::thisProcess());
+            if (url.isEmpty()) url = entryUrl(path);
+            // Without its fragment: that is where the nonce rides.
             QUrl logged(url);
             logged.setFragment(QString());
             qInfo() << "[main] Opening web UI:" << logged.toString();
-            openInBrowser(url);
+            mw::openInBrowser(url);
         });
         // Defer so the TLS listener is fully accepting before the browser hits it.
         QTimer::singleShot(1200, opener, [opener]() { opener->start(); });
@@ -9210,32 +9591,17 @@ int main(int argc, char* argv[])
 
     // The channel the other programs of this install reach this server by: the
     // tray icon of a server that runs as a service, the command line, a second
-    // launch (server/LocalChannel.h). Opened last, once every route it may ask
-    // for exists. A server that cannot open it says so and runs without one: it
-    // never shares a name something else already holds.
-    mw::localchannel::Server localChannel;
-    {
-        const QString endpoint = mw::localchannel::endpointFor(
-            mw::localchannel::channelName(mw::edition::productName(), mw::edition::devFlag()),
-            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
-        // Its own account alone, unless it runs as a service: nobody signs in
-        // with a service's account, and the tray icon that stands for it runs
-        // in the session of whoever is at the PC.
-        const mw::localchannel::Audience audience = mw::localchannel::audienceFor(
-            !qEnvironmentVariableIsEmpty("MW_SERVICE"), mw::localchannel::runsInSessionZero());
-        QString why;
-        const bool open = localChannel.listen(
-            endpoint,
-            [&server](const mw::localchannel::Request& request,
-                      mw::localchannel::Server::Respond respond) {
-                server.serveLocal(request, std::move(respond));
-            },
-            &why, audience);
-        if (open)
-            Logger::info(QStringLiteral("[LocalChannel] open"));
-        else
-            Logger::error(QStringLiteral("[LocalChannel] not open: %1").arg(why));
-    }
+    // launch (server/LocalChannel.h). Open since the start, it is routed to the
+    // server now, once every route it may ask for exists. A server that could
+    // not open it says so and runs without one: it never shares a name
+    // something else already holds.
+    *localChannelRoute = [&server](const mw::localchannel::Request& request,
+                                   mw::localchannel::Server::Respond respond) {
+        server.serveLocal(request, std::move(respond));
+    };
+    localChannel.route();
+    machineChannel.route();
+    Logger::info(QStringLiteral("[LocalChannel] routed to the server"));
 
 #ifndef Q_OS_WIN
     // A stop by signal (systemctl stop, the package's pkill, a shutdown, the

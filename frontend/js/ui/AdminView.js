@@ -35,6 +35,8 @@ import { t, getLanguage } from '../i18n/i18n.js';
 import { escapeHtml } from '../util/escapeHtml.js';
 import { refreshClientLog } from '../util/ClientLog.js';
 import { GamepadDriverNotice } from './GamepadDriverNotice.js';
+import { showFeedbackDialog } from './FeedbackDialog.js';
+import { titleVersionHtml } from './titleVersion.js';
 
 export class AdminView {
     // Backend statusJson "phase" values that mean activation is still running.
@@ -46,6 +48,26 @@ export class AdminView {
         'issuing_certificate',
         'configuring_ports',
     ];
+
+    // Shown while the router keeps a port forward this install made under an
+    // address this PC no longer has, and will not let it be removed from here
+    // (router_stale_removal_refused). A fixed text, in English only: nothing a
+    // router answered is ever shown, and no address.
+    static STALE_FORWARD_NOTICE =
+        'A port forward to an old address of this PC could not be removed: remove it in your box.';
+
+    // Shown while the router keeps a TCP 443 forward this install made and
+    // will not let it be removed from here, under this PC's address or an old
+    // one (router443_stale_removal_refused). A fixed text, in English only:
+    // nothing a router answered is ever shown, and no address.
+    static TCP443_STUCK_NOTICE =
+        'A TCP 443 port forward to this PC could not be removed: remove it in your box.';
+
+    // Shown while the list of router ports in settings.json
+    // (router_ports_allowed) is refused: nothing is asked of the box until it is
+    // mended. A fixed text, in English only; the rule it breaks is in the log.
+    static PORT_LIST_REFUSED_NOTICE =
+        'The router port list in settings.json (router_ports_allowed) is refused, so nothing is asked of your box: the server log says why.';
 
     // Mirrors AuthManager::MIN_ADMIN_PASSWORD_LEN — checked here only to fail
     // fast; the backend refuses anything shorter regardless.
@@ -127,9 +149,13 @@ export class AdminView {
         this._rendezvousOnline = false; // the held line is actually up
         this._rendezvousError = ''; // why the client stopped trying, if it did
         this._lastError = '';
-        // The router keeps a 443 forward this install made under an address
-        // this PC no longer has, and will not let it be removed from here.
+        // The router keeps a 443 forward this install made, and will not let
+        // it be removed from here (TCP443_STUCK_NOTICE).
         this._router443StaleRefused = false;
+        // The same of any other forward (STALE_FORWARD_NOTICE).
+        this._routerStaleRefused = false;
+        // The list of router ports is refused (PORT_LIST_REFUSED_NOTICE).
+        this._portListRefused = false;
 
         // Activation loader: live step reported by the backend (statusJson.phase).
         this._activating = false;
@@ -197,14 +223,15 @@ export class AdminView {
         this._hostAppsScreen = 'primary';
         /** @type {{source: string, name: string, listed: boolean, dismissed: boolean}[]} */
         this._hostAppsDetected = [];
-        // Diagnostics (Advanced): the two modes in force, and whether the
-        // command line holds each on for this run — its box then cannot
-        // turn it off. The logs archive, while it is being built.
+        // Diagnostics (Advanced): debug mode in force, and whether --debug
+        // holds it on for this run — the box then cannot turn it off. The logs
+        // archive, while it is being built.
         this._debugMode = false;
         this._debugModeCli = false;
-        this._verboseLogs = false;
-        this._verboseLogsCli = false;
         this._logsBusy = false;
+        // Feedback: what GET /api/feedback answered, or null for no section.
+        /** @type {{available: boolean, max_message: number, attachment: {version?: string, edition?: string, os?: string}}|null} */
+        this._feedback = null;
 
         // Dirty tracking: snapshot of values at load time
         this._cleanState = {};
@@ -280,6 +307,20 @@ export class AdminView {
     }
 
     async _loadState() {
+        // Feedback asked beside the settings, not after them. No section when
+        // the server cannot send it (a LAN-only build) or does not know the
+        // route (an older server). Whatever goes wrong asking leaves the
+        // section out and never the settings: even a call that throws.
+        const feedback = Promise.resolve()
+            .then(() => BackendClient.getFeedbackStatus())
+            .then(
+                (f) => {
+                    this._feedback = f && f.available === true ? f : null;
+                },
+                () => {
+                    this._feedback = null;
+                },
+            );
         try {
             const admin = await BackendClient.getAdminSettings();
             this._httpsPort = admin.https_port || 443;
@@ -301,14 +342,10 @@ export class AdminView {
             this._hostLayout = admin.keyboard_host_layout === true;
             this._autostartSupported = admin.autostart_supported === true;
             this._autostartEnabled = admin.autostart_enabled === true;
-            // The two boxes of the router's ports: what the file asks, and
-            // whether the shared ports run in this process. The first box is
-            // applied by a restart of the server (restart_pending while it
-            // waits for the streams); the second at once, while they run.
+            // The box of the router's ports: what the file asks. It is applied
+            // by a restart of the server (restart_pending while it waits for
+            // the streams).
             this._sharedPorts = admin.ice_udp_mux !== false;
-            this._tcp443 = admin.ice_tcp_443 !== false;
-            this._sharedPortsRunning = admin.shared_ports_running === true;
-            this._tcp443Applies = admin.tcp443_applies === true;
             this._sharedPortsRestartPending = admin.restart_pending === true;
             // Two values, not one: what was chosen (often nothing) and what the
             // PC is called. The field shows the first and offers the second as
@@ -319,8 +356,6 @@ export class AdminView {
             this._instanceNameMax = admin.instance_name_max || 32;
             this._debugMode = admin.debug_mode === true;
             this._debugModeCli = admin.debug_mode_cli === true;
-            this._verboseLogs = admin.verbose_logs === true;
-            this._verboseLogsCli = admin.verbose_logs_cli === true;
             // How long a remembered device stays signed in (issue #60), and the
             // value the owner acknowledged. Whole numbers only: anything else
             // reads as the default, so an older server shows no warning.
@@ -331,6 +366,7 @@ export class AdminView {
         } catch (err) {
             console.warn('[Admin] Failed to load server settings:', err);
         }
+        await feedback;
     }
 
     async _loadStreamingState() {
@@ -411,6 +447,8 @@ export class AdminView {
             // A yes or a no from the server, sent to the admin alone; the words
             // are this page's own (see the notice in render()).
             this._router443StaleRefused = status.router443_stale_removal_refused === true;
+            this._routerStaleRefused = status.router_stale_removal_refused === true;
+            this._portListRefused = status.router_ports_allowed_refused === true;
             this._lastError = status.last_error || '';
             // Auto-uncheck the toggle when the backend reports an error: an error
             // means the feature is not operational, so the checkbox must not look
@@ -742,15 +780,13 @@ export class AdminView {
         return prefix;
     }
 
-    // "One shared port for streams" and "Also through TCP 443" (settings.json
-    // ice_udp_mux, ice_tcp_443). The second only while the shared ports run
-    // and where it can apply (not a DEV identity): hidden otherwise, its stored
-    // value kept. Both read-only for a view that may not write them. The first
-    // is applied by a restart of the server, so ticking it only asks, just
-    // under the box: Apply writes it, Cancel puts the box back.
+    // "One shared port for streams" (settings.json ice_udp_mux), read-only for
+    // a view that may not write it. It is applied by a restart of the server,
+    // so ticking it only asks, just under the box: Apply writes it, Cancel puts
+    // the box back. TCP 443 has no box: the server asks for it when a browser
+    // needs it.
     _renderRouterPortBoxes() {
         const disabled = this._isLocalhost() ? '' : 'disabled';
-        const show443 = this._sharedPortsRunning && this._tcp443Applies;
         const asking = this._sharedPortsAsk !== null;
         const sharedShown = asking ? this._sharedPortsAsk : this._sharedPorts;
         return `
@@ -775,16 +811,6 @@ export class AdminView {
                         ${
                             this._sharedPortsRestartPending
                                 ? `<p class="settings-hint" id="shared-ports-waiting">${t('admin.sharedPortsRestartWaiting')}</p>`
-                                : ''
-                        }
-                        ${
-                            show443
-                                ? `
-                        <label class="settings-checkbox-label">
-                            <input type="checkbox" id="chk-tcp443" ${disabled}
-                                   ${this._tcp443 ? 'checked' : ''} />
-                            <span class="settings-checkbox-text">${t('admin.tcp443Box')}</span>
-                        </label>`
                                 : ''
                         }
                     </div>`;
@@ -841,20 +867,6 @@ export class AdminView {
                     console.error('[Admin] Failed to save the shared ports box:', err);
                     Toast.error(t('admin.saveFailed', { message: err.message }));
                     sharedApply.disabled = false; // the question stays open
-                }
-            });
-        }
-        const tcp443Chk = this.container.querySelector('#chk-tcp443');
-        if (tcp443Chk) {
-            tcp443Chk.addEventListener('change', async () => {
-                const on = tcp443Chk.checked;
-                try {
-                    await BackendClient.saveAdminSettings({ ice_tcp_443: on });
-                    this._tcp443 = on;
-                } catch (err) {
-                    console.error('[Admin] Failed to save the TCP 443 box:', err);
-                    Toast.error(t('admin.saveFailed', { message: err.message }));
-                    tcp443Chk.checked = !on; // revert
                 }
             });
         }
@@ -962,7 +974,7 @@ export class AdminView {
             this.container.innerHTML = `
                 <div class="admin-view" id="view-admin">
                     <div class="admin-header">
-                        <h2>${t('admin.title')}</h2>
+                        <h2>${t('admin.title')}${titleVersionHtml()}</h2>
                         <button class="view-close-btn" id="btn-admin-close"
                                 title="${this.esc(t('common.close'))}">&times;</button>
                     </div>
@@ -1049,7 +1061,7 @@ export class AdminView {
         this.container.innerHTML = `
             <div class="admin-view" id="view-admin">
                 <div class="admin-header">
-                    <h2>${t('admin.title')}</h2>
+                    <h2>${t('admin.title')}${titleVersionHtml()}</h2>
                     <button class="view-close-btn" id="btn-admin-close"
                             title="${this.esc(t('admin.closeDiscard'))}">&times;</button>
                 </div>
@@ -1245,15 +1257,38 @@ export class AdminView {
                             : ''
                     }
 
-                    <!-- A 443 forward this install made under an address this
-                         PC no longer has, which the router will not let it
-                         remove. A fixed text, in English only: nothing a
-                         router answered is ever shown here, and no address. -->
+                    <!-- A 443 forward this install made, which the router will
+                         not let it remove (TCP443_STUCK_NOTICE). -->
                     ${
                         this._router443StaleRefused
                             ? `
+                        <div class="internet-info-box internet-info-error" id="tcp443-stuck">
+                            <p>${AdminView.TCP443_STUCK_NOTICE}</p>
+                        </div>
+                    `
+                            : ''
+                    }
+
+                    <!-- The same of any other forward this install made under
+                         such an address (STALE_FORWARD_NOTICE). -->
+                    ${
+                        this._routerStaleRefused
+                            ? `
                         <div class="internet-info-box internet-info-error">
-                            <p>A 443 forward to an old address of this PC could not be removed: remove it in your box.</p>
+                            <p>${AdminView.STALE_FORWARD_NOTICE}</p>
+                        </div>
+                    `
+                            : ''
+                    }
+
+                    <!-- The list of router ports in settings.json is refused
+                         (PORT_LIST_REFUSED_NOTICE): a yes from the server, the
+                         words this page's own. -->
+                    ${
+                        this._portListRefused
+                            ? `
+                        <div class="internet-info-box internet-info-error" id="port-list-refused">
+                            <p>${AdminView.PORT_LIST_REFUSED_NOTICE}</p>
                         </div>
                     `
                             : ''
@@ -1495,6 +1530,7 @@ export class AdminView {
                 </div>
                 ${this._renderNativeHost()}
                 ${this._renderAdvanced()}
+                ${this._renderFeedback()}
             </div>
         `;
 
@@ -1881,11 +1917,11 @@ export class AdminView {
         // Apps on this PC: each change saved at once.
         this._bindHostApps();
 
-        // Diagnostics (Advanced): both modes saved at once, the archive on click.
-        for (const id of ['#chk-debug-mode', '#chk-verbose-logs']) {
-            const chk = /** @type {HTMLInputElement|null} */ (this.container.querySelector(id));
-            if (chk) chk.addEventListener('change', () => void this._saveDiagMode(chk));
-        }
+        // Diagnostics (Advanced): the box saved at once, the archive on click.
+        const debugChk = /** @type {HTMLInputElement|null} */ (
+            this.container.querySelector('#chk-debug-mode')
+        );
+        if (debugChk) debugChk.addEventListener('change', () => void this._saveDiagMode(debugChk));
         const historyLink = this.container.querySelector('#link-connection-history');
         if (historyLink)
             historyLink.addEventListener('click', (e) => {
@@ -1894,6 +1930,8 @@ export class AdminView {
             });
         const logsBtn = this.container.querySelector('#btn-download-logs');
         if (logsBtn) logsBtn.addEventListener('click', () => void this._downloadLogs());
+        const feedbackBtn = this.container.querySelector('#btn-send-feedback');
+        if (feedbackBtn) feedbackBtn.addEventListener('click', () => this._openFeedback());
 
         // Port field dirty tracking
         const portInput = this.container.querySelector('#admin-https-port');
@@ -3069,8 +3107,7 @@ export class AdminView {
                 <!-- Advanced -->
                 <div class="settings-section" id="admin-section-advanced">
                     <h3 class="settings-section-title">${t('admin.advanced')}</h3>
-                    ${this._renderDiagMode('chk-debug-mode', this._debugMode, this._debugModeCli, 'debugMode', '--debug')}
-                    ${this._renderDiagMode('chk-verbose-logs', this._verboseLogs, this._verboseLogsCli, 'verboseLogs', '--verbose')}
+                    ${this._renderDiagMode()}
                     <div class="settings-field">
                         <span class="settings-label">${t('admin.logs')}</span>
                         <p class="setting-desc">${t('admin.logsDesc')}</p>
@@ -3089,24 +3126,52 @@ export class AdminView {
         `;
     }
 
+    // Last of the page, owner only (the whole page is), and only when this
+    // server can send it.
+    _renderFeedback() {
+        if (!this._feedback) return '';
+        return `
+                <!-- Feedback -->
+                <div class="settings-section" id="admin-section-feedback">
+                    <h3 class="settings-section-title">${t('feedback.title')}</h3>
+                    <div class="settings-field">
+                        <p class="setting-desc">${t('feedback.desc')}</p>
+                        <button class="btn btn-secondary" id="btn-send-feedback">
+                            ${t('feedback.open')}
+                        </button>
+                    </div>
+                </div>
+        `;
+    }
+
+    // The dialog keeps what was typed to itself: nothing of it is logged here.
+    _openFeedback() {
+        const f = this._feedback;
+        if (!f) return;
+        showFeedbackDialog({
+            maxMessage: Number.isInteger(f.max_message) && f.max_message > 0 ? f.max_message : 1600,
+            attachment: f.attachment || null,
+            send: (body) => BackendClient.sendFeedback(body),
+            onSent: () => Toast.success(t('feedback.sent')),
+        });
+    }
+
     /**
-     * One diagnostic mode's box. Locked on when the command line turned the
-     * mode on for this run: unticking it could not turn it off.
-     * @param {string} id
-     * @param {boolean} on
-     * @param {boolean} fromCli
-     * @param {'debugMode'|'verboseLogs'} key
-     * @param {string} flag
+     * The Debug box: the debug options and the detailed logs, one switch.
+     * Locked on when --debug turned it on for this run: unticking it could not
+     * turn it off. --verbose alone, a developer's switch, has no box.
      */
-    _renderDiagMode(id, on, fromCli, key, flag) {
+    _renderDiagMode() {
+        const on = this._debugMode;
+        const fromCli = this._debugModeCli;
         return `
                     <div class="settings-field">
                         <label class="settings-checkbox-label">
-                            <input type="checkbox" id="${id}" ${on ? 'checked' : ''} ${fromCli ? 'disabled' : ''} />
-                            <span class="settings-checkbox-text">${t('admin.' + key)}</span>
+                            <input type="checkbox" id="chk-debug-mode" ${on ? 'checked' : ''} ${fromCli ? 'disabled' : ''} />
+                            <span class="settings-checkbox-text">${t('admin.debugMode')}</span>
                         </label>
-                        <p class="setting-desc">${t('admin.' + key + 'Desc')}</p>
-                        ${fromCli ? `<p class="settings-hint">${t('admin.setByCommandLine', { flag })}</p>` : ''}
+                        <p class="setting-desc">${t('admin.debugModeDesc')}</p>
+                        ${fromCli ? `<p class="settings-hint">${t('admin.setByCommandLine', { flag: '--debug' })}</p>` : ''}
                     </div>
         `;
     }
@@ -3137,27 +3202,20 @@ export class AdminView {
     }
 
     /**
-     * Save one diagnostic mode from its box. The server answers with the mode
-     * in force, which the box then shows. Debug mode reaches this page at
-     * once; other pages pick it up the next time they load.
+     * Save the Debug box. The server answers with the mode in force, which the
+     * box then shows. It reaches this page at once; other pages pick it up the
+     * next time they load.
      * @param {HTMLInputElement} chk
      */
     async _saveDiagMode(chk) {
-        const debug = chk.id === 'chk-debug-mode';
         const enabled = chk.checked;
         try {
-            const resp = await BackendClient.saveAdminSettings(
-                debug ? { debug_mode: enabled } : { verbose_logs: enabled },
-            );
-            const inForce = (debug ? resp.debug_mode : resp.verbose_logs) === true;
-            if (debug) this._debugMode = inForce;
-            else this._verboseLogs = inForce;
+            const resp = await BackendClient.saveAdminSettings({ debug_mode: enabled });
+            const inForce = resp.debug_mode === true;
+            this._debugMode = inForce;
             chk.checked = inForce;
-            if (debug) void refreshClientLog();
-            let key;
-            if (debug) key = inForce ? 'admin.debugModeOn' : 'admin.debugModeOff';
-            else key = inForce ? 'admin.verboseLogsOn' : 'admin.verboseLogsOff';
-            Toast.success(t(key));
+            void refreshClientLog();
+            Toast.success(t(inForce ? 'admin.debugModeOn' : 'admin.debugModeOff'));
         } catch (err) {
             console.error('[Admin] Failed to save a diagnostic mode:', err);
             Toast.error(t('admin.saveFailed', { message: /** @type {Error} */ (err).message }));

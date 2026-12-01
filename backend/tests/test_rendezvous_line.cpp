@@ -85,6 +85,24 @@ struct MuteServer
         });
         return server.listen(address, port);
     }
+
+    bool reachable()
+    {
+        // A machine may allow an IPv6 listener but refuse loopback connects
+        // (for example, WSAEACCES). Use the same socket policy as the client.
+        QTcpSocket probe;
+        probe.connectToHost(server.serverAddress(), server.serverPort());
+        if (!probe.waitForConnected(1000)) {
+            std::fprintf(stderr, "  (loopback %s unavailable: %s)\n",
+                         qPrintable(server.serverAddress().toString()),
+                         qPrintable(probe.errorString()));
+            return false;
+        }
+        probe.abort();
+        const bool taken = waitFor([&]() { return accepted == 1; }, 1000);
+        accepted = 0;
+        return taken;
+    }
 };
 
 /// A stand-in that takes the line and keeps the Host it was asked for. Every
@@ -487,12 +505,13 @@ void run_rendezvous_line_tests()
         MuteServer mute4;
         MuteServer mute6;
         const bool staged = has4 && has6 && mute4.listen(QHostAddress::LocalHost) &&
-                            mute6.listen(QHostAddress::LocalHostIPv6, mute4.server.serverPort());
+                            mute6.listen(QHostAddress::LocalHostIPv6, mute4.server.serverPort()) &&
+                            mute4.reachable() && mute6.reachable();
         if (!qtCanPinLine()) {
             std::fprintf(stderr, "  (skipped: Qt %s cannot pin the line, nothing is raced)\n",
                          qVersion());
         } else if (!staged) {
-            std::fprintf(stderr, "  (skipped: localhost is not dual-stack here)\n");
+            std::fprintf(stderr, "  (skipped: localhost is not reachable in both families here)\n");
         } else {
             qputenv("MW_RENDEZVOUS_URL",
                     QStringLiteral("http://localhost:%1").arg(mute4.server.serverPort()).toUtf8());

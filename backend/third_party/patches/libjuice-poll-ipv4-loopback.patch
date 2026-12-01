@@ -1,0 +1,17 @@
+Use IPv4 loopback for the Windows poll thread's private wakeup socket.
+Some Windows network policies allow IPv6 listeners but refuse traffic to ::1.
+The wakeup is internal to this process and needs no IPv6 address; relying on
+that path delays work and shutdown until the poll timeout on those systems.
+
+diff --git a/src/conn_poll.c b/src/conn_poll.c
+--- a/src/conn_poll.c
++++ b/src/conn_poll.c
+@@ -154,7 +154,7 @@
+ 	udp_socket_config_t interrupt_config;
+ 	memset(&interrupt_config, 0, sizeof(interrupt_config));
+-	interrupt_config.bind_address = "localhost";
++	interrupt_config.bind_address = "127.0.0.1";
+ 	registry_impl->interrupt_sock = udp_create_socket(&interrupt_config);
+ 	if (registry_impl->interrupt_sock == INVALID_SOCKET) {
+ 		JLOG_FATAL("Dummy socket creation failed");
+ 		free(registry_impl);

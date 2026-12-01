@@ -41,7 +41,8 @@ int relaunch()
     wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!words) return static_cast<int>(GetLastError());
     QStringList arguments;
-    for (int i = 1; i < count; ++i) arguments << QString::fromWCharArray(words[i]);
+    for (int i = 1; i < count; ++i)
+        arguments << QString::fromWCharArray(words[i]);
     LocalFree(words);
     const auto parameters = mw::OwnedChild::commandLine({}, arguments).toStdWString();
     const auto directory = QDir::toNativeSeparators(QDir::currentPath()).toStdWString();
@@ -57,7 +58,8 @@ int relaunch()
         const DWORD error = GetLastError();
         if (error != ERROR_CANCELLED) {
             const auto message = QStringLiteral("Administrator startup failed (Windows error %1).")
-                                     .arg(error).toStdWString();
+                                     .arg(error)
+                                     .toStdWString();
             MessageBoxW(nullptr, message.c_str(), L"MoonlightWeb", MB_OK | MB_ICONERROR);
         }
         return static_cast<int>(error);

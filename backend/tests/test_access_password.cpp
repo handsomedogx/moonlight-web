@@ -27,7 +27,7 @@ HttpResponse send(RestRouter& router, const QString& path, const QJsonObject& bo
     router.dispatchAsync(req, [&reply](HttpResponse response) { reply = std::move(response); });
     return reply;
 }
-}
+} // namespace
 
 void run_access_password_tests()
 {
@@ -43,15 +43,18 @@ void run_access_password_tests()
     const QString loginPath = QStringLiteral("/api/auth/password");
     const QString password = QStringLiteral("a dorm password 123!");
     const QString nextPassword = QStringLiteral("different password 456!");
-    const QString publicKey = QString::fromLatin1(PairingCrypto::publicKeySpkiFromPrivatePem(
-        PairingCrypto::generatePrivateKeyPem()).toBase64());
+    const QString publicKey = QString::fromLatin1(
+        PairingCrypto::publicKeySpkiFromPrivatePem(PairingCrypto::generatePrivateKeyPem())
+            .toBase64());
     CHECK(!publicKey.isEmpty());
     CHECK(!auth.accessPasswordEnabled());
     CHECK_EQ(send(router, adminPath, {{"password", password}}).statusCode, 403);
     CHECK_EQ(send(router, adminPath, {}, false, "GET").statusCode, 403);
     CHECK_EQ(send(router, adminPath, {{"password", "short"}}, true).statusCode, 400);
     CHECK_EQ(send(router, adminPath, {{"default_display", 1.5}}, true).statusCode, 400);
-    CHECK_EQ(send(router, adminPath, {{"password", password}, {"default_display", 7}}, true).statusCode, 200);
+    CHECK_EQ(
+        send(router, adminPath, {{"password", password}, {"default_display", 7}}, true).statusCode,
+        200);
     CHECK(auth.accessPasswordEnabled());
     CHECK(settings.accessPasswordDigest() != password);
     CHECK(!auth.adminPasswordSet());
@@ -61,7 +64,8 @@ void run_access_password_tests()
 
     CHECK_EQ(send(router, loginPath, {{"password", password}}).statusCode, 400);
     CHECK_EQ(auth.activeSessionCount(), 0);
-    auto response = send(router, loginPath, {{"password", password}, {"public_key", publicKey}, {"remember", true}});
+    auto response = send(router, loginPath,
+                         {{"password", password}, {"public_key", publicKey}, {"remember", true}});
     CHECK_EQ(response.statusCode, 200);
     const QString cookie = response.headers.value("Set-Cookie");
     const QString token = cookie.section(';', 0, 0).mid(11);
@@ -74,13 +78,16 @@ void run_access_password_tests()
     CHECK(!auth.isHostSession(token));
     CHECK(!auth.isAdminSession(token));
     CHECK(auth.homeScreenKey(token).isEmpty());
-    CHECK_EQ(QJsonDocument::fromJson(response.body).object().value("auto_connect_display").toInt(), 7);
+    CHECK_EQ(QJsonDocument::fromJson(response.body).object().value("auto_connect_display").toInt(),
+             7);
     // Password-origin sessions can never become persistent or host sessions by arguments.
-    const QString forced = auth.createSession(SessionOrigin::Password, "198.51.100.91", "public PC", true, false);
+    const QString forced =
+        auth.createSession(SessionOrigin::Password, "198.51.100.91", "public PC", true, false);
     CHECK(auth.isEphemeralSession(forced));
     CHECK(!auth.isHostSession(forced));
     const QString pinSession = auth.createSession(SessionOrigin::Pin, "192.168.1.3", "own PC");
-    QFile sessions(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/sessions.json");
+    QFile sessions(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+                   "/sessions.json");
     CHECK(sessions.open(QIODevice::ReadOnly));
     const QByteArray persisted = sessions.readAll();
     sessions.close();
@@ -106,9 +113,11 @@ void run_access_password_tests()
     CHECK(auth.setAccessPassword(password));
     // Failures share a limiter, so switching addresses cannot reset the budget.
     for (int n = 0; n < 3; ++n)
-        CHECK(auth.validateAccessPassword(QString("203.0.113.%1").arg(n + 1), "wrong").result != AuthManager::Valid);
+        CHECK(auth.validateAccessPassword(QString("203.0.113.%1").arg(n + 1), "wrong").result !=
+              AuthManager::Valid);
     CHECK(auth.accessPasswordLockout("203.0.113.100") > 0);
-    CHECK(auth.validateAccessPassword("203.0.113.100", password).result == AuthManager::RateLimited);
+    CHECK(auth.validateAccessPassword("203.0.113.100", password).result ==
+          AuthManager::RateLimited);
     // Password attempts do not consume the PIN's separate budget.
     CHECK(auth.validatePin("203.0.113.100", auth.generatePin()).result == AuthManager::Valid);
     auth.destroyAllSessions();

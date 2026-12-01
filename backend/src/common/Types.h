@@ -18,12 +18,44 @@
 #pragma once
 
 #include <QByteArray>
+#include <QList>
 #include <QMap>
 #include <QSet>
 #include <QString>
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <functional>
+
+/// One group of a Windows token: its SID as text, and its attributes as the
+/// token states them (SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY, …).
+struct TokenGroup
+{
+    QString sid;
+    quint32 attributes = 0;
+};
+
+/// Who asked over the local channel, as the server's end of the channel read it
+/// (LocalChannel.cpp): the caller's own token on Windows, taken from the pipe
+/// once per connection. Facts only; RequestGuard::localCallerVerdict decides.
+/// Nothing in it comes from what the caller wrote, nor from its process ID.
+struct LocalCaller
+{
+    bool readable = false;     ///< false: nothing below could be read
+    QString sid;               ///< the account, as LocalChannel's sidText() writes it
+    QList<TokenGroup> groups;  ///< every group of the token, with its attributes
+    quint32 integrityRid = 0;  ///< the token's mandatory level (SECURITY_MANDATORY_*_RID)
+    bool appContainer = false; ///< an AppContainer token
+    bool restricted = false;   ///< a restricted token (IsTokenRestricted)
+    qint64 uid = -1;           ///< elsewhere: the socket peer's account, read by the kernel
+};
+
+/// An account of this machine, as its system names it: a SID in text on
+/// Windows, a uid elsewhere. Nobody (no SID, uid -1) when it is not known.
+struct MachineAccount
+{
+    QString sid;
+    qint64 uid = -1;
+};
 
 struct HttpRequest
 {
@@ -41,6 +73,11 @@ struct HttpRequest
     QMap<QString, QString> pathParams;
     QByteArray body;
     QString clientAddress;      // Populated by HttpServer from socket peer
+    quint16 clientPort = 0;     // That peer's port, and our own end of the
+    QString serverAddress;      // connection: the address and port the socket
+    quint16 serverPort = 0;     // was accepted on, and whether it speaks TLS.
+    bool serverTls = false;     // Set by HttpServer from the socket alone; 0
+                                // and empty off a socket (tunnel, local channel).
     bool isLocal = false;       // Populated by HttpServer: loopback peer OR a valid
                                 // host-key session (browser on the host machine
                                 // reaching us through the public domain) OR a LAN
@@ -98,6 +135,14 @@ struct HttpRequest
     bool localChannel = false;  // Asked over the local channel by a program of this
                                 // install (server/LocalChannel.h), set by HttpServer
                                 // alone: the tray of a server that runs as a service.
+
+    // With localChannel, set by the channel's server end and never from the
+    // wire: who asked, as that end read it (LocalChannel.cpp);
+    LocalCaller localCaller;
+    // whether the channel was opened to the people signed in at this PC (a service);
+    bool localChannelService = false;
+    // and who asked, for the log alone (process and image), never part of a decision.
+    QString localCallerLabel;
 };
 
 struct HttpResponse

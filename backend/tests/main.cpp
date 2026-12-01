@@ -89,6 +89,7 @@ void run_client_unique_id_tests();
 void run_multiseat_tests();
 void run_session_metrics_tests();
 void run_error_reports_tests();
+void run_feedback_tests();
 void run_us_scancode_tests();
 void run_input_watchdog_tests();
 void run_clipboard_sensitivity_tests();
@@ -100,6 +101,8 @@ void run_native_capabilities_json_tests();
 void run_edition_tests();
 void run_windows_elevation_tests();
 void run_detached_process_tests();
+void run_child_stdio_tests();
+int run_child_stdio_probe(int argc, char** argv);
 void run_autostart_entry_tests();
 void run_launch_env_tests();
 void run_kms_helper_protocol_tests();
@@ -111,6 +114,8 @@ void run_ice_mux_tcp_tests();
 void run_ice_mux_ports_tests();
 void run_tcp443_guard_tests();
 void run_tcp443_probe_tests();
+void run_tcp443_demand_tests();
+void run_allowed_ports_tests();
 void run_mux_refuse_tests();
 void run_ice_mux_handles_tests();
 int run_ice_mux_adopt_child(int argc, char** argv);
@@ -138,8 +143,11 @@ void run_auth_status_route_tests();
 void run_host_key_route_tests();
 void run_launch_gate_tests();
 void run_local_channel_tests();
+void run_svcfind_tests();
 void run_host_key_vault_tests();
+void run_owner_handoff_tests();
 void run_owner_link_wait_tests();
+void run_owner_link_open_tests();
 void run_local_request_tests();
 void run_quit_server_tests();
 void run_router_quit_tests();
@@ -157,6 +165,10 @@ void run_takeover_notice_tests();
 
 int main(int argc, char** argv)
 {
+    // The second process of the ChildStdio test: it reads what it holds as
+    // its very first act, says it, and ends. Not a run of the suite.
+    if (argc > 1 && std::strcmp(argv[1], "--child-stdio-probe") == 0)
+        return run_child_stdio_probe(argc, argv);
     // As the package's launcher starts a native worker: that mode first,
     // then what the second process is to do (test_ice_mux_handles.cpp).
     if (argc > 2 && std::strcmp(argv[1], "--stream-worker") == 0) {
@@ -280,6 +292,7 @@ int main(int argc, char** argv)
     run_multiseat_tests();
     run_session_metrics_tests();
     run_error_reports_tests();
+    run_feedback_tests();
     run_us_scancode_tests();
     run_input_watchdog_tests();
     run_clipboard_sensitivity_tests();
@@ -291,6 +304,7 @@ int main(int argc, char** argv)
     run_edition_tests();
     run_windows_elevation_tests();
     run_detached_process_tests();
+    run_child_stdio_tests();
     run_autostart_entry_tests();
     run_launch_env_tests();
     run_kms_helper_protocol_tests();
@@ -302,6 +316,8 @@ int main(int argc, char** argv)
     run_ice_mux_ports_tests();
     run_tcp443_guard_tests();
     run_tcp443_probe_tests();
+    run_tcp443_demand_tests();
+    run_allowed_ports_tests();
     run_mux_refuse_tests();
     run_ice_mux_handles_tests();
     run_owner_account_tests();
@@ -322,8 +338,11 @@ int main(int argc, char** argv)
     run_host_key_route_tests();
     run_launch_gate_tests();
     run_local_channel_tests();
+    run_svcfind_tests();
     run_host_key_vault_tests();
+    run_owner_handoff_tests();
     run_owner_link_wait_tests();
+    run_owner_link_open_tests();
     run_local_request_tests();
     run_quit_server_tests();
     run_router_quit_tests();

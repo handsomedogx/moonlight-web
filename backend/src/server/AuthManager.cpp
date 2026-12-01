@@ -731,7 +731,8 @@ void AuthManager::revokePasswordSessions()
     QStringList ids;
     for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it)
         if (it->origin == SessionOrigin::Password) ids.append(it.key());
-    for (const QString& id : ids) destroySession(id);
+    for (const QString& id : ids)
+        destroySession(id);
 }
 
 bool AuthManager::isPasswordSession(const QString& token) const
@@ -754,7 +755,7 @@ int AuthManager::accessPasswordLockout(const QString& ip) const
 }
 
 AuthManager::ValidateResult AuthManager::validateAccessPassword(const QString& ip,
-                                                               const QString& password)
+                                                                const QString& password)
 {
     cleanupExpired();
     const QString bucket = QStringLiteral("access|") + rateLimitKey(ip);
@@ -1120,7 +1121,7 @@ AuthManager::ShortApproval AuthManager::shortApprovalState(const QString& token)
         std::end(kShortApproverOrigins))
         return ShortApproval::Allowed;
     // Every condition but its origin holds, and its origin is not known: a
-    // device paired before v0.4.4, which did not keep how a session was made.
+    // device paired before v0.5.0, which did not keep how a session was made.
     // Only that exact case is told to pair again (TVNAO1 A); a known origin
     // outside the list (a certificate, the home screen, the host key) is not.
     return s.origin == SessionOrigin::Unknown ? ShortApproval::ReappairNeeded

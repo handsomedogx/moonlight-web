@@ -92,6 +92,7 @@ import {
     IS_APPLE,
     IS_GECKO,
     IS_IOS,
+    IS_STANDALONE,
     SUPPORTS_CANVAS_TEARING,
     decoderRidesOutGaps,
     decodesThroughGaps,
@@ -180,6 +181,13 @@ import { boothTakeoverBody } from './BoothText.js';
 import { openSupportPage, showSupportButton } from '../util/supportNudge.js';
 import { BMC_LOGO } from './bmcLogo.js';
 import { fitStreamBrand } from './streamBrandFit.js';
+import {
+    gamingHelperLevel,
+    FIT_FULL,
+    FIT_KEYS,
+    FIT_NO_FS_COMBO,
+    FIT_NONE,
+} from './gamingHelperFit.js';
 import { placeGamepadButton, placeKeyboardButton } from './streamBarButtons.js';
 import { StreamViewKeyboard } from './StreamViewKeyboard.js';
 import { StreamViewTouch } from './StreamViewTouch.js';
@@ -685,6 +693,13 @@ export class StreamView {
         // a moment (Chrome right after Escape), and the next click asks again.
         this._lockFreeLook = lockFreeLookWanted(IS_IOS);
         this._lockRefusalFinal = IS_IOS;
+        // Where the refusal is final, it is known before any click
+        // (IPADPRE = A, 26/11/2026): the first moves are lock-free look, and
+        // the edge turns work from the start. The first click is still
+        // the "click to capture": it is kept from the game, and it asks once
+        // (_lockRefusalKnown). The button it pressed is let go the same way.
+        this._captureClickOwed = false;
+        this._captureDownKept = false;
         // A TV's taps come from its browser's cursor: one off the picture is
         // ignored (_tvTapOffPicture), not pinned to the nearest edge.
         this._tvCursor = IS_TV;
@@ -1843,6 +1858,7 @@ export class StreamView {
         this._onPaste = (e) => this.handlePaste(e);
         this._onPointerDownFlush = () => this._flushPendingClipboard();
         this._onWindowBlur = () => {
+            this._stopEdgeTurn();
             this._releaseAllPhysKeys();
             this._penLift();
         };
@@ -2020,6 +2036,7 @@ export class StreamView {
         // ("Start streams in fullscreen") hid both, and on a desktop nothing
         // else brought them back (issue #35).
         this._onFsChangeLock = () => {
+            this._stopEdgeTurn();
             this._syncKeyboardLock();
             this._syncFullscreenControls();
             this._updateMobileFsButtonVisibility();
@@ -2036,6 +2053,7 @@ export class StreamView {
             // Going to background can swallow keyups — release everything so no
             // modifier stays stuck on the host.
             if (document.visibilityState === 'hidden') {
+                this._stopEdgeTurn();
                 this._releaseAllPhysKeys();
                 this._penLift();
                 this._touchPadLetGo();
@@ -2084,7 +2102,10 @@ export class StreamView {
         // so the quit beacon must also be sent here. Sent even when
         // event.persisted is true (bfcache): the stream cannot survive a page
         // freeze, so a restored page would resume in a dead state anyway.
-        this._onPageHide = () => this._onBeforeUnload();
+        this._onPageHide = () => {
+            this._stopEdgeTurn();
+            this._onBeforeUnload();
+        };
 
         // Reference validity: false after a gap/error, true once a keyframe is decoded.
         // Delta frames are dropped when false to avoid corrupted output.
@@ -4873,7 +4894,8 @@ export class StreamView {
     /**
      * The host refused the microphone under the running stream (issue #69):
      * the track stops, so the browser's indicator goes out, the button goes,
-     * and the shortcut has nothing left to open. Said once, as at a launch.
+     * and the shortcut has nothing left to open. A line of the log, as at a
+     * launch (app.js), not a banner: the button going is what the viewer sees.
      *
      * @param {string} why - the host's reason
      */
@@ -4889,7 +4911,7 @@ export class StreamView {
             this._micBtn = null;
             this._positionGamingOverlay();
         }
-        if (!this._standby) Toast.warning(t('stream.micUnavailable', { why }));
+        if (!this._standby) console.info('[Mic] Not sent:', why || '(no reason given)');
     }
 
     /** @param {string} state - MicUplink.state */
@@ -6912,18 +6934,36 @@ export class StreamView {
      * exit reminder, ending in X (toggle fullscreen) instead of Z (release).
      */
     _fsComboKeysHtml() {
-        const isMac = /Mac/.test(navigator.platform);
-        const modA = isMac ? 'Cmd' : 'Ctrl';
-        const modB = isMac ? 'Option' : 'Alt';
-        const modC = isMac ? 'Ctrl' : 'Shift';
-        const keys = isMac ? [modC, modB, modA, 'X'] : [modC, modA, modB, 'X'];
-        let html = '<span class="fs-combo">';
-        for (let i = 0; i < keys.length; i++) {
-            if (i > 0) html += '<span class="fs-plus">+</span>';
-            html += '<kbd>' + keys[i] + '</kbd>';
-        }
-        html += '</span>';
-        return html;
+        return '<span class="fs-combo">' + StreamView._gamingComboHtml('X', 'fs-plus') + '</span>';
+    }
+
+    /**
+     * The gaming-mode combo ending in `last`, as <kbd> chips. On a Mac (and an
+     * iPad, which says it is one) in Apple's own symbols and order, ⌃⌥⌘, which
+     * take a third of the room of the words (HDRHELP); elsewhere
+     * Shift + Ctrl + Alt, the names on the keys.
+     * @param {string} last
+     * @param {string} plusClass
+     */
+    static _gamingComboHtml(last, plusClass) {
+        const keys = StreamView._gamingComboKeys(last);
+        if (/Mac/.test(navigator.platform)) return keys.map((k) => '<kbd>' + k + '</kbd>').join('');
+        return keys
+            .map((k) => '<kbd>' + k + '</kbd>')
+            .join('<span class="' + plusClass + '">+</span>');
+    }
+
+    /** The same combo as plain text, for a tooltip. @param {string} last */
+    static _gamingComboText(last) {
+        const keys = StreamView._gamingComboKeys(last);
+        return /Mac/.test(navigator.platform) ? keys.join('') : keys.join('+');
+    }
+
+    /** @param {string} last */
+    static _gamingComboKeys(last) {
+        return /Mac/.test(navigator.platform)
+            ? ['⌃', '⌥', '⌘', last]
+            : ['Shift', 'Ctrl', 'Alt', last];
     }
 
     /**
@@ -6935,19 +6975,11 @@ export class StreamView {
      */
     _buildGamingOverlayContent() {
         if (!this._gamingOverlay) return;
-        const isMac = /Mac/.test(navigator.platform);
-        const modA = isMac ? 'Cmd' : 'Ctrl';
-        const modB = isMac ? 'Option' : 'Alt';
-        const modC = isMac ? 'Ctrl' : 'Shift';
-        // Win order: Shift + Ctrl + Alt + Z — Mac: Ctrl + Option + Cmd + Z
-        const keys = isMac ? [modC, modB, modA, 'Z'] : [modC, modA, modB, 'Z'];
-        let html = '<span class="gm-keys">';
-        for (let i = 0; i < keys.length; i++) {
-            if (i > 0) html += '<span class="gm-plus">+</span>';
-            html += '<kbd>' + keys[i] + '</kbd>';
-        }
-        html += '</span>';
-        html += '<span class="gm-text">' + t('stream.gamingExitTitle') + '</span>';
+        // Win: Shift + Ctrl + Alt + Z — Mac: ⌃⌥⌘Z. The words are short; the
+        // whole sentence is the tooltip.
+        let html =
+            '<span class="gm-keys">' + StreamView._gamingComboHtml('Z', 'gm-plus') + '</span>';
+        html += '<span class="gm-text">' + t('stream.gamingExitShort') + '</span>';
         this._gamingOverlay.innerHTML = html;
         this._gamingOverlay.title = t('stream.gamingExitTitle');
     }
@@ -7029,6 +7061,10 @@ export class StreamView {
         // Default: button back to its CSS-centered position (cleared each pass so
         // the group-centering offset below is never left stale).
         if (fsBtn) fsBtn.style.transform = '';
+        // Every helper shown again before measuring; the fit below takes back
+        // what does not fit (HDRHELP). No paint happens in between.
+        if (el) el.classList.remove('gm-short', 'gm-no-room');
+        if (fsBtn) fsBtn.classList.remove('fs-no-combo');
         // Require a REAL on-screen rect: in native fullscreen the header (and its
         // button) is hidden via CSS, so style.display stays '' while the rect
         // collapses to 0. Docking off a 0-rect would slam the card to top-left
@@ -7070,7 +7106,12 @@ export class StreamView {
             }
             const micSpan = mic ? micW + (vol ? micGap : 0) : 0;
             const left = vol || mic ? volW + micSpan + gap : 0;
-            const right = dock ? el.getBoundingClientRect().width + gap : 0;
+            // The group may not reach the buttons on the right: the helpers
+            // give way, the reminder's words first (gamingHelperFit.js).
+            const level = this._fitGamingHelpers(fsBtn, r, el, dock, left, gap, [vol, mic, brand]);
+            const hideReminder = dock && level >= FIT_NONE;
+            if (el) el.classList.toggle('gm-no-room', hideReminder);
+            const right = dock && !hideReminder ? el.getBoundingClientRect().width + gap : 0;
             const shift = (right - left) / 2;
             if (shift) fsBtn.style.transform = `translate(calc(-50% - ${shift}px), -50%)`;
             const rb = fsBtn.getBoundingClientRect();
@@ -7099,6 +7140,63 @@ export class StreamView {
             el.style.transform = '';
         }
         return false;
+    }
+
+    /**
+     * Measures the gaming-mode helpers with everything shown, picks how much
+     * of them the bar can hold (gamingHelperLevel), and applies it: the
+     * reminder without its words, Fullscreen without its combo. What is no
+     * longer on the bar is in Fullscreen's tooltip. Hiding the reminder itself
+     * is the caller's, which also decides where it goes.
+     * @param {HTMLElement} fsBtn
+     * @param {DOMRect} fsRect  Fullscreen, measured with its combo
+     * @param {HTMLElement | null} el  the reminder
+     * @param {boolean} dock  whether the reminder goes in the bar
+     * @param {number} soundW  what the sound group takes left of Fullscreen
+     * @param {number} gap
+     * @param {Array<Element | null | undefined>} apart  out of the flow, or the mark
+     * @returns {number} the level (FIT_FULL … FIT_NONE)
+     */
+    _fitGamingHelpers(fsBtn, fsRect, el, dock, soundW, gap, apart) {
+        const header = fsBtn.parentElement;
+        if (!header) return FIT_FULL;
+        const hr = header.getBoundingClientRect();
+        const centre = hr.left + hr.width / 2;
+        // The first button of the flow right of the middle: Stop, Share, the
+        // keyboard, the on-screen controller. Without one, the bar's padding.
+        let limit = hr.right - (parseFloat(getComputedStyle(header).paddingRight) || 0);
+        for (const child of header.children) {
+            if (child === fsBtn || apart.includes(child)) continue;
+            const cr = child.getBoundingClientRect();
+            if (cr.width > 0 && cr.right > centre && cr.left < limit) limit = cr.left;
+        }
+        const combo = fsBtn.querySelector('.fs-combo');
+        // A part also takes the flex gap before it (6px on Fullscreen, 8px in
+        // the reminder) and its own margin.
+        const comboW = combo ? combo.getBoundingClientRect().width + 10 : 0;
+        const text = dock && el ? el.querySelector('.gm-text') : null;
+        const level = gamingHelperLevel({
+            centre,
+            limit,
+            gap,
+            fsW: fsRect.width,
+            fsComboW: comboW,
+            soundW,
+            remW: dock && el ? el.getBoundingClientRect().width : 0,
+            remTextW: text ? text.getBoundingClientRect().width + 8 : 0,
+        });
+        if (el) el.classList.toggle('gm-short', level >= FIT_KEYS);
+        fsBtn.classList.toggle('fs-no-combo', level >= FIT_NO_FS_COMBO);
+        let title = t('stream.enterFullscreen');
+        if (this._gamingMode && level >= FIT_NO_FS_COMBO) {
+            title += ' (' + StreamView._gamingComboText('X') + ')';
+        }
+        if (this._gamingMode && dock && level >= FIT_NONE) {
+            title +=
+                ' · ' + t('stream.gamingExitTitle') + ' (' + StreamView._gamingComboText('Z') + ')';
+        }
+        fsBtn.title = title;
+        return level;
     }
 
     // ── Stats overlay (refreshed every 500ms) ────────────────────────────
@@ -9558,6 +9656,7 @@ export class StreamView {
             } else if (
                 this._pointerLockRefused &&
                 this._lockFreeLook &&
+                this._mouseAllowed !== false &&
                 this._lookFreeByDeltas(e)
             ) {
                 // Lock-free look (iOS, or key mw_lookfree): no lock to be had, so the browser's own
@@ -9565,14 +9664,25 @@ export class StreamView {
                 // browser reports movement, edge or not. The host's cursor no
                 // longer follows the local one: a look mode, not for menus —
                 // so only while the host hides its pointer (_lookFreeByDeltas).
-                if (e.movementX || e.movementY) {
-                    this._sendRelativeMouse(e.movementX, e.movementY);
+                // While the vertical turn sends, the hand's small dy does
+                // not: never both on one axis (V3). A larger one stops
+                // the turn (_edgeTurnMove) and goes out as it is.
+                const dy =
+                    this._edgeTurnVertActive() &&
+                    Math.abs(e.movementY) <= StreamView.EDGE_TURN_REAL_PX
+                        ? 0
+                        : e.movementY;
+                if (e.movementX || dy) {
+                    this._sendRelativeMouse(e.movementX, dy);
                     this._noteMouseSent(e);
+                    // The host's pointer moves by deltas again: its reports
+                    // place the drawing (_clientCursorHostSaid).
+                    this._steeredAbsolute = false;
                     // Where the page draws the host's pointer (a tablet), that
                     // drawing is the only thing to aim with: move it by the
                     // same motion the host was sent (IPADAIM, 15/11/2026).
                     const s = this._mouseSensitivity;
-                    this._clientCursorMoved(e.movementX * s, e.movementY * s);
+                    this._clientCursorMoved(e.movementX * s, dy * s);
                 }
                 this._edgeTurnMove(e);
             } else {
@@ -9589,8 +9699,9 @@ export class StreamView {
                 // Keep the arrow over the surrounding letterbox bars.
                 const inside = rawX >= 0 && rawY >= 0 && rawX <= rect.width && rawY <= rect.height;
                 if (!IS_TOUCH_DEVICE) this._applyLocalCursor(inside);
-                // Outside the picture (letterbox bars) → don't move the host cursor.
-                if (!inside) return;
+                // Outside the picture (letterbox bars) → don't move the host
+                // cursor; nor for a guest who watches without the mouse (P1).
+                if (!inside || this._mouseAllowed === false) return;
                 const x = Math.round(Math.max(0, Math.min(rawX, rect.width)));
                 const y = Math.round(Math.max(0, Math.min(rawY, rect.height)));
                 const refW = Math.round(rect.width);
@@ -9613,6 +9724,17 @@ export class StreamView {
         // Click to capture focus: set host cursor at clicked position, then grab pointer.
         this._onGamingClick = (e) => {
             if (this._mouseFocused) return; // Already focused — click handled by mousedown/mouseup
+            // The refusal known before any click: this one is still the
+            // capture's, kept from the game (P2), and asks once all the same.
+            // No absolute move to the clicked point: the host's pointer is
+            // already where the deltas or the absolute moves put it.
+            if (this._captureClickOwed) {
+                e.preventDefault();
+                this._captureClickOwed = false;
+                this._announceLockRefusal();
+                this._lockPointerOnClick();
+                return;
+            }
             // Refused already: the click went out as a click (mousedown/up).
             // On iOS asking again would only be refused again; elsewhere the
             // refusal may have been a moment's, so this click asks once more.
@@ -9621,6 +9743,8 @@ export class StreamView {
                 return;
             }
             e.preventDefault();
+            // A guest who watches without the mouse: the click moves nothing (P1).
+            if (this._mouseAllowed === false) return;
 
             // Send absolute position so the host cursor teleports to the clicked point
             const rect = this._mediaRect();
@@ -9642,14 +9766,46 @@ export class StreamView {
 
         // Mouse button events: only send when focused (pre-focus click only
         // captures), or once the browser has refused the lock for good.
+        // The capture's click is the game's neither down nor up.
         this._onGamingMouseDown = (e) => {
-            if (this._mouseFocused || this._pointerLockRefused) this.handleMouseDown(e);
+            if (this._mouseFocused) {
+                this.handleMouseDown(e);
+            } else if (this._captureClickOwed) {
+                this._captureDownKept = true;
+            } else if (this._pointerLockRefused && this._mouseAllowed !== false) {
+                this.handleMouseDown(e);
+            }
         };
         this._onGamingMouseUp = (e) => {
-            if (this._mouseFocused || this._pointerLockRefused) this.handleMouseUp(e);
+            if (this._mouseFocused) {
+                this.handleMouseUp(e);
+            } else if (this._captureDownKept) {
+                this._captureDownKept = false;
+            } else if (this._pointerLockRefused && this._mouseAllowed !== false) {
+                this.handleMouseUp(e);
+            }
         };
         this.inputEl.addEventListener('mousedown', this._onGamingMouseDown);
         this.inputEl.addEventListener('mouseup', this._onGamingMouseUp);
+        this._lockRefusalKnown();
+    }
+
+    /**
+     * Where the lock is never granted (_lockRefusalFinal), say so as gaming
+     * mode starts rather than at the first click (IPADPRE = A): the moves go
+     * out as lock-free look from the first one, and the edge turns work
+     * before any click. The first click stays the capture's (_onGamingClick).
+     * A guest without the mouse is not refused anything: nothing was asked.
+     */
+    _lockRefusalKnown() {
+        if (!this._lockRefusalFinal || !this._gamingMode || this.pointerLocked) return;
+        if (this._mouseAllowed === false || this._pointerLockRefused) return;
+        this._pointerLockRefused = true;
+        this._captureClickOwed = true;
+        this._captureDownKept = false;
+        console.log(
+            '[StreamView] Mouse: pointer lock never granted here — lock-free from the start',
+        );
     }
 
     /** Hide the local arrow cursor when a client point sits over the streamed
@@ -10195,6 +10351,9 @@ export class StreamView {
         const s = this._hostCursorScale > 0 ? this._hostCursorScale : 1;
         p.x = Math.max(0, Math.min(fw - 1, p.x + cssDx * sens * gain * s));
         p.y = Math.max(0, Math.min(fh - 1, p.y + cssDy * sens * gain * s));
+        // The host's pointer is put exactly here: until the mouse sends deltas
+        // again, a report of its position can only be late (IPADJUMPFIX).
+        this._steeredAbsolute = true;
         this.webrtc.send({
             type: 'mousemove',
             x: Math.round(p.x),
@@ -10248,12 +10407,16 @@ export class StreamView {
         // reports the deltas move it (see _onGamingMouseMove). Only while the
         // moves go out as deltas: in between they are absolute again
         // (_lookFreeByDeltas), and the drawing follows the viewer's pointer;
-        // before the first move has said which, the deltas are assumed.
+        // before the first move has said which, the deltas are assumed. Not
+        // after a finger or the remote has put the host's pointer at an exact
+        // point (_steeredAbsolute): a report a round trip old would pull the
+        // drawing back behind the finger (IPADJUMPFIX, iPad, 27/11/2026).
         const lookFree =
             this._gamingMode &&
             this._pointerLockRefused &&
             this._lockFreeLook &&
-            this._lookFreeDeltas !== false;
+            this._lookFreeDeltas !== false &&
+            !this._steeredAbsolute;
         if (this._clientCursorPos && !lookFree) return;
         if (msg.visible === false) return;
         let x = Number(msg.x),
@@ -10307,6 +10470,18 @@ export class StreamView {
     static EDGE_TURN_MAX_SPEED = 1500;
     /** The motion before the edge that sets the speed. */
     static EDGE_TURN_SAMPLE_MS = 100;
+    /**
+     * The band before the top and bottom edges the vertical turn runs in, at
+     * the least: the black above and below the picture is the band where it
+     * is deeper (VERTBAND = C, _edgeTurnBands).
+     */
+    static EDGE_TURN_BAND_PX = 48;
+    /** How long the pointer rests in that band before the vertical turn starts. */
+    static EDGE_TURN_REST_MS = 200;
+    /** A move larger than this, on either axis, is the hand's own (V3). */
+    static EDGE_TURN_REAL_PX = 2;
+    /** The vertical turn's cap without a real move (VERTCAP, Bruno 16/11/2026). */
+    static EDGE_TURN_VERT_MAX_MS = 3000;
 
     /**
      * Lock-free look turns the camera on at the page's edge (IPADFPS,
@@ -10321,6 +10496,11 @@ export class StreamView {
      * at the speed the hand had when it got there. Leaving the edge, letting
      * go, or anything a real move would not survive stops it.
      *
+     * Up and down, the edges belong to iPadOS (the notification centre at the
+     * top, the home bar at the bottom): the pointer never rests on them. In
+     * full screen only, a band before them does instead (VERTFIX,
+     * 16/11/2026): see _edgeTurnVertMove. A corner turns sideways only.
+     *
      * Called by every lock-free move that went out as deltas.
      */
     _edgeTurnMove(e) {
@@ -10329,30 +10509,35 @@ export class StreamView {
         if (e.movementX) samples.push({ t: now, dx: e.movementX });
         while (samples.length && now - samples[0].t > StreamView.EDGE_TURN_SAMPLE_MS)
             samples.shift();
+        const samplesY = (this._edgeTurnSamplesY ??= []);
+        if (e.movementY) samplesY.push({ t: now, dy: e.movementY });
+        while (samplesY.length && now - samplesY[0].t > StreamView.EDGE_TURN_SAMPLE_MS)
+            samplesY.shift();
         if (e.movementX) this._edgeTurnCapped = false;
         const w = window.innerWidth;
         const dir = e.clientX <= 0.5 ? -1 : w > 0 && e.clientX >= w - 1.5 ? 1 : 0;
-        // Off the edge, or moving back into the page: no turn.
+        // Off the edge, or moving back into the page: no sideways turn.
         if (!dir || e.movementX * dir < 0) {
-            this._stopEdgeTurn();
+            if (this._edgeTurn?.axis === 'x') this._stopEdgeTurn();
+            this._edgeTurnVertMove(e, now);
             return;
         }
         const turn = this._edgeTurn;
-        if (turn && turn.dir === dir) {
+        if (turn && turn.axis === 'x' && turn.dir === dir) {
             turn.lastEventMs = now;
             return;
         }
+        // On a side edge, a vertical turn or its rest gives way (V5).
         this._stopEdgeTurn();
         if (this._edgeTurnCapped || !this._edgeTurnMayRun()) return;
         let sum = 0;
         for (const p of samples) if (p.dx * dir > 0) sum += Math.abs(p.dx);
-        const speed = Math.max(
-            StreamView.EDGE_TURN_MIN_SPEED,
-            Math.min(StreamView.EDGE_TURN_MAX_SPEED, (sum * 1000) / StreamView.EDGE_TURN_SAMPLE_MS),
-        );
+        const speed = StreamView._edgeTurnSpeed(sum);
         this._edgeTurn = {
+            axis: 'x',
             dir,
             speed,
+            active: true,
             startMs: now,
             lastEventMs: now,
             lastTickMs: now,
@@ -10365,9 +10550,134 @@ export class StreamView {
         );
     }
 
+    /** A turn's speed from the motion towards the edge in the last sample window. */
+    static _edgeTurnSpeed(sum) {
+        return Math.max(
+            StreamView.EDGE_TURN_MIN_SPEED,
+            Math.min(StreamView.EDGE_TURN_MAX_SPEED, (sum * 1000) / StreamView.EDGE_TURN_SAMPLE_MS),
+        );
+    }
+
+    /**
+     * How deep the top and bottom bands are, from each edge of the window of
+     * height h (VERTBAND = C, Bruno 26/11/2026): all the black above or below
+     * the picture (a 16:9 stream on a 4:3 iPad leaves some), so that none of
+     * it is dead and the picture's edge is where the turn begins; and
+     * EDGE_TURN_BAND_PX where there is less black, or none.
+     */
+    _edgeTurnBands(h) {
+        const min = StreamView.EDGE_TURN_BAND_PX;
+        const r = this._mediaRect();
+        if (!r || !(r.height > 0)) return { top: min, bottom: min };
+        return {
+            top: Math.max(min, r.top),
+            bottom: Math.max(min, h - (r.top + r.height)),
+        };
+    }
+
+    /** Whether the page is in full screen now (the vertical turn's condition). */
+    static _edgeTurnFullscreen() {
+        return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+
+    /**
+     * ...or in the page's own full screen in a home-screen app, where it is
+     * the only one (_enterCssFallbackFullscreen): there the page is the
+     * whole screen as well. Not in a browser's tab, under its toolbar.
+     */
+    _edgeTurnFullscreenNow(standalone = IS_STANDALONE) {
+        return StreamView._edgeTurnFullscreen() || (this._cssFullscreen === true && standalone);
+    }
+
+    /**
+     * The vertical turn (VERTFIX = A, V1-V7). Armed only in full screen,
+     * by a pointer that came into the band before the top or bottom edge
+     * moving towards that edge (V4) — a pointer that slides into it sideways
+     * arms nothing. Once the pointer has rested there for EDGE_TURN_REST_MS,
+     * the turn runs at the speed the hand had, until a real move (more than
+     * EDGE_TURN_REAL_PX: one towards the edge rests it again, and it starts
+     * again after the same rest; any other disarms it), leaving the band, the edge
+     * itself (iPadOS takes it: no turn until the pointer has left the band,
+     * V2) or EDGE_TURN_VERT_MAX_MS. Its deltas are a real move's, on the same
+     * timer as the sideways turn (V5, V6).
+     */
+    _edgeTurnVertMove(e, now) {
+        const h = window.innerHeight;
+        const cy = e.clientY;
+        const dy = e.movementY || 0;
+        const stopY = () => {
+            if (this._edgeTurn?.axis === 'y') this._stopEdgeTurn();
+        };
+        if (!this._edgeTurnFullscreenNow() || !(h > 0)) {
+            stopY();
+            this._edgeVertSpent = false;
+            return;
+        }
+        if (cy <= 1 || cy >= h - 1) {
+            stopY();
+            this._edgeVertSpent = true;
+            return;
+        }
+        const band = this._edgeTurnBands(h);
+        const dir = cy <= band.top ? -1 : cy >= h - band.bottom ? 1 : 0;
+        if (!dir) {
+            stopY();
+            this._edgeVertSpent = false;
+            return;
+        }
+        const turn = this._edgeTurn;
+        if (this._edgeVertSpent || (turn && turn.axis !== 'y')) return;
+        const real =
+            Math.abs(dy) > StreamView.EDGE_TURN_REAL_PX ||
+            Math.abs(e.movementX || 0) > StreamView.EDGE_TURN_REAL_PX;
+        // Away from the edge: disarmed until the next move towards it.
+        if (dy * dir < 0 && real) {
+            stopY();
+            return;
+        }
+        let sum = 0;
+        // The net motion towards the edge: a jitter back and forth sums to nothing.
+        for (const p of this._edgeTurnSamplesY) sum += p.dy * dir;
+        // Towards the edge, by more than a jitter over the sample window: a
+        // pointer that slides in sideways arms nothing (V4).
+        const towards = dy * dir > 0 && sum > StreamView.EDGE_TURN_REAL_PX;
+        if (turn && turn.dir === dir) {
+            if (!real) return;
+            // The hand's own move (V3): towards the edge, the turn rests
+            // again, armed; any other — aiming sideways in the band — and it
+            // is disarmed until the next move towards the edge (R1).
+            if (!towards) {
+                stopY();
+                return;
+            }
+            if (turn.active) {
+                turn.active = false;
+                console.log('[StreamView] Mouse: edge turn stopped');
+            }
+            turn.restSince = now;
+            turn.speed = StreamView._edgeTurnSpeed(sum);
+            return;
+        }
+        stopY();
+        if (!towards || !this._edgeTurnMayRun()) return;
+        this._edgeTurn = {
+            axis: 'y',
+            dir,
+            speed: StreamView._edgeTurnSpeed(sum),
+            active: false,
+            restSince: now,
+            startMs: now,
+            lastEventMs: now,
+            lastTickMs: now,
+            carry: 0,
+            owner: this._onGamingMouseMove,
+            raf: requestAnimationFrame(() => this._edgeTurnTick()),
+        };
+    }
+
     /**
      * Whether the turn may send now: what a real lock-free move needs, read
-     * again at every frame (E1, SR) — a guest whose mouse is taken back mid-
+     * again at every frame (E1) — a guest whose mouse is taken back mid-
      * turn, a mode toggled, the lock granted, the tab hidden all stop it.
      */
     _edgeTurnMayRun() {
@@ -10391,30 +10701,66 @@ export class StreamView {
         if (!turn) return;
         turn.raf = 0;
         const now = performance.now();
-        if (turn.owner !== this._onGamingMouseMove || !this._edgeTurnMayRun()) {
+        const vertical = turn.axis === 'y';
+        if (
+            turn.owner !== this._onGamingMouseMove ||
+            !this._edgeTurnMayRun() ||
+            (vertical && !this._edgeTurnFullscreenNow())
+        ) {
             this._stopEdgeTurn();
             return;
         }
-        if (now - turn.lastEventMs > StreamView.EDGE_TURN_IDLE_MS) {
-            this._stopEdgeTurn();
-            return;
-        }
-        if (now - turn.startMs > StreamView.EDGE_TURN_MAX_MS) {
-            this._edgeTurnCapped = true;
-            this._stopEdgeTurn();
-            return;
+        if (vertical) {
+            if (!turn.active) {
+                if (now - turn.restSince < StreamView.EDGE_TURN_REST_MS) {
+                    turn.raf = requestAnimationFrame(() => this._edgeTurnTick());
+                    return;
+                }
+                turn.active = true;
+                turn.startMs = now;
+                turn.lastTickMs = now;
+                console.log(
+                    `[StreamView] Mouse: edge turn ${turn.dir > 0 ? 'down' : 'up'}, ${Math.round(turn.speed)} px/s`,
+                );
+            }
+            if (now - turn.startMs > StreamView.EDGE_TURN_VERT_MAX_MS) {
+                this._edgeVertSpent = true;
+                this._stopEdgeTurn();
+                return;
+            }
+        } else {
+            if (now - turn.lastEventMs > StreamView.EDGE_TURN_IDLE_MS) {
+                this._stopEdgeTurn();
+                return;
+            }
+            if (now - turn.startMs > StreamView.EDGE_TURN_MAX_MS) {
+                this._edgeTurnCapped = true;
+                this._stopEdgeTurn();
+                return;
+            }
         }
         // A frame's worth, never more than a short frame's after a stall.
         const dt = Math.min(now - turn.lastTickMs, 50);
         turn.lastTickMs = now;
-        const x = turn.dir * turn.speed * (dt / 1000) + turn.carry;
-        const out = Math.trunc(x);
-        turn.carry = x - out;
+        const d = turn.dir * turn.speed * (dt / 1000) + turn.carry;
+        const out = Math.trunc(d);
+        turn.carry = d - out;
         if (out) {
-            this._sendRelativeMouse(out, 0);
-            this._clientCursorMoved(out * this._mouseSensitivity, 0);
+            const s = this._mouseSensitivity;
+            if (vertical) {
+                this._sendRelativeMouse(0, out);
+                this._clientCursorMoved(0, out * s);
+            } else {
+                this._sendRelativeMouse(out, 0);
+                this._clientCursorMoved(out * s, 0);
+            }
         }
         turn.raf = requestAnimationFrame(() => this._edgeTurnTick());
+    }
+
+    /** Whether the vertical turn is sending now: the hand's small dy waits (V3). */
+    _edgeTurnVertActive() {
+        return this._edgeTurn?.axis === 'y' && this._edgeTurn.active === true;
     }
 
     _stopEdgeTurn() {
@@ -10422,7 +10768,7 @@ export class StreamView {
         if (!turn) return;
         this._edgeTurn = null;
         if (turn.raf) cancelAnimationFrame(turn.raf);
-        console.log('[StreamView] Mouse: edge turn stopped');
+        if (turn.active) console.log('[StreamView] Mouse: edge turn stopped');
     }
 
     /** Draw (or hide) the pointer where we think it is. */
@@ -10766,7 +11112,10 @@ export class StreamView {
         this._mouseAllowed = allowed;
         console.log(`[StreamView] Mouse ${allowed ? 'given to' : 'taken from'} this viewer`);
         if (this._kbdBtn) this._kbdBtn.hidden = !allowed;
-        if (allowed) return;
+        if (allowed) {
+            this._lockRefusalKnown();
+            return;
+        }
         this._hideVirtualKeyboard();
         if (document.pointerLockElement === this.inputEl) document.exitPointerLock();
         if (this.inputEl) this.inputEl.style.cursor = 'default';
@@ -10878,11 +11227,23 @@ export class StreamView {
     _pointerLockRefusedForGood(why) {
         clearTimeout(this._lockWatch);
         this._lockWatch = 0;
-        if (this._pointerLockRefused || this.pointerLocked || !this._gamingMode) return;
+        if (this.pointerLocked || !this._gamingMode) return;
+        // Known before the click (_lockRefusalKnown): the click's answer is
+        // still worth a line, it says how this browser refuses.
+        if (this._pointerLockRefused) {
+            if (this._lockRefusalFinal)
+                console.log(`[StreamView] Mouse: pointer lock refused again (${why})`);
+            return;
+        }
         this._pointerLockRefused = true;
         console.log(
             `[StreamView] Mouse: pointer lock refused (${why}) — clicks now go to the host`,
         );
+        this._announceLockRefusal();
+    }
+
+    /** The "click to capture" goes, and the viewer is told once why. */
+    _announceLockRefusal() {
         // "Click to capture" would ask for something this browser won't give.
         if (this.hintEl) this.hintEl.style.display = 'none';
         if (!StreamView._lockRefusedToastShown) {
@@ -13091,6 +13452,8 @@ export class StreamView {
 
     handleWheel(e) {
         e.preventDefault();
+        // A guest who watches without the mouse turns no wheel either (P1).
+        if (this._mouseAllowed === false) return;
         // A trackpad pinch: Ctrl on the event, and no Ctrl key down here. It
         // zooms on the host, and never turns around with the wheel.
         if (e.ctrlKey && !this._realCtrlHeld()) {
@@ -13227,6 +13590,7 @@ export class StreamView {
             clearTimeout(this._lockWatch);
             this._lockWatch = 0;
             this._pointerLockRefused = false;
+            this._captureClickOwed = false;
         }
         this._mouseFocused = this.pointerLocked;
         // The hint asks for a click only gaming mode answers. Leaving gaming
@@ -13970,6 +14334,7 @@ export class StreamView {
             const fw = this._pictureWidth(),
                 fh = this._pictureHeight();
             if (p && fw > 0 && fh > 0) {
+                this._steeredAbsolute = true; // as the finger: see _clientCursorSteer
                 this._sendToHost({
                     type: 'mousemove',
                     x: Math.round(p.x),

@@ -2,7 +2,9 @@
 #
 #   dnsdist  public DNS entry point :53  → pdns:5300  (anti-amplification, rate-limit)
 #   pdns     official PowerDNS image, internal only    (DNS :5300 + REST API :8081)
-#   caddy    public :80/:443 → pdns:8081 / umami:3000  (HTTPS API + site + stats, auto-TLS)
+#   caddy    public :80/:443 → site + stats (umami:3000), auto-TLS
+#            also dnsapi.{domain} → mw-proxy (the only caller of pdns:8081)
+#            also api.{domain}: closed, 410 Gone
 #            also updates.{domain} → mw-proxy:8080 (cached release mirror + census)
 #            also metrics.{domain} → mw-proxy:8080 (session census)
 #            also stream.{domain} → bootstrap page + /v1/ → mw-rendezvous:8090
@@ -82,8 +84,8 @@ services:
       MW_PDNS_OWNER_SECRET: ${MW_PDNS_OWNER_SECRET}
       # New-subdomain rate limit per client IP per hour (0 = unlimited).
       MW_PROXY_MAX_NEW_PER_HOUR: ${MW_PROXY_MAX_NEW_PER_HOUR:-20}
-      # `off` stops NEW sub-domains being created; existing ones keep updating
-      # and renewing until February 2027. Thrown the day 0.3.0 ships — see
+      # `off` stops NEW sub-domains being created; existing ones are not cut
+      # off before January 2027. Thrown the day 0.3.0 ships — see
       # README.md §Retiring the sub-domains.
       MW_SUBDOMAIN_REGISTRATION: ${MW_SUBDOMAIN_REGISTRATION:-on}
       # Update relay (updates.${MW_DOMAIN} → /v1/update). Counts which versions
@@ -122,7 +124,7 @@ services:
     environment:
       # HMAC key used to store identifier ownership — SECRET, server-side only.
       # Separate from MW_PDNS_OWNER_SECRET on purpose: that one authorises a DNS
-      # zone claim and retires with the sub-domain mechanism in February 2027.
+      # zone claim and retires with the sub-domain mechanism in January 2027.
       MW_RDV_OWNER_SECRET: ${MW_RDV_OWNER_SECRET}
       # New-identifier claims per client IP per hour (0 = unlimited).
       MW_RDV_MAX_NEW_PER_HOUR: ${MW_RDV_MAX_NEW_PER_HOUR:-20}
@@ -142,6 +144,36 @@ services:
     cap_drop: ["ALL"]                               # high port :8090, no caps
     pids_limit: 200
     mem_limit: 128m
+
+  # ── mw-feedback: the "Send feedback" relay ─────────────────────────────────
+  # Posts an instance owner's message to the moderators' private Discord
+  # channel. The ONLY holder of the webhook URL: it is set here and nowhere
+  # else, so no other service ever has it in its environment. Never published;
+  # Caddy exposes it as https://stream.${MW_DOMAIN}/v1/feedback (stream.caddy).
+  # Empty = feedback off, every request answered 503. See mw-feedback/main.go.
+  #
+  # Nothing to write and nothing to keep: read-only root, no volume, and a
+  # network of its own that only Caddy shares — it cannot reach PowerDNS, the
+  # rendezvous or anything else here, only the Internet (Discord) and Caddy.
+  mw-feedback:
+    build: ./mw-feedback
+    image: moonlight-mw-feedback:latest
+    container_name: moonlight-mw-feedback
+    restart: unless-stopped
+    environment:
+      # SECRET — the Discord webhook URL, https://discord.com/api/webhooks/…
+      # If it leaks: regenerate it in Discord, replace it in .env, then
+      # `docker compose up -d --no-deps mw-feedback`.
+      MW_FEEDBACK_WEBHOOK: ${MW_FEEDBACK_WEBHOOK:-}
+      # Messages for everybody together, per hour and per day.
+      MW_FEEDBACK_MAX_PER_HOUR: ${MW_FEEDBACK_MAX_PER_HOUR:-30}
+      MW_FEEDBACK_MAX_PER_DAY: ${MW_FEEDBACK_MAX_PER_DAY:-100}
+    networks: [mwfeedback]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]                               # high port :8091, no caps
+    pids_limit: 50
+    mem_limit: 64m
 
   # ── coturn: STUN, and only STUN ────────────────────────────────────────────
   # Answers "what address did this packet come from?" on stream.${MW_DOMAIN}:3478
@@ -238,7 +270,7 @@ services:
       MW_TLS_INTERNAL: ${MW_TLS_INTERNAL:-}
     ports:
       - "80:80/tcp"      # Let's Encrypt HTTP-01 challenge
-      - "443:443/tcp"    # PowerDNS REST API over HTTPS (api.${MW_DOMAIN})
+      - "443:443/tcp"    # HTTPS: website, stream., dnsapi., updates., metrics., stats.
     volumes:
       - caddy_data:/data             # cert storage (Let's Encrypt)
       - caddy_config:/config
@@ -257,7 +289,8 @@ services:
     # mw-edge as well: stream.dev.${MW_DOMAIN} is proxied to the staging
     # project's Caddy (mw-dev-caddy), which joins that network from its own
     # compose file. Nothing else crosses it.
-    networks: [mwnet, mw-edge]
+    # mwfeedback: the one other member is mw-feedback (stream.caddy, /v1/feedback).
+    networks: [mwnet, mw-edge, mwfeedback]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     cap_add: ["NET_BIND_SERVICE"]                   # bind :80 / :443
@@ -350,6 +383,15 @@ networks:
   # stream.dev.* across it. Owned (created) here, joined as `external` by
   # docker-compose.dev.yml — so production comes up on its own, and the dev
   # project needs production to exist first, which is the right dependency.
+  # mw-feedback and Caddy, nobody else: the relay holds the webhook and parses
+  # free text from the Internet, so it gets no path to PowerDNS, mw-proxy or the
+  # rendezvous. A plain bridge, so it still reaches Discord. IPv4 only: nothing
+  # published on it, and Caddy talks to the relay by name. MTU 1400 for the same
+  # reason as above — its one outbound connection crosses eth0.
+  mwfeedback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"
   mw-edge:
     driver: bridge
     name: mw-edge

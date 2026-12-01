@@ -3,7 +3,9 @@
 > ⚠️ **Retirement.** The per-instance-subdomain mechanism this stack served is
 > retired for new MoonlightWeb installs; only instances that registered a
 > subdomain before the retirement still write here, and the author's shared
-> instance shuts that role down in **February 2027**. The box keeps its other
+> instance shuts that role down in **January 2027**: sub-domains registered by
+> v0.2.x are not cut off before then. After that, each one keeps working until
+> its current certificate expires. The box keeps its other
 > roles (marketing site, stats, update relay) beyond that date, and the stack
 > remains usable by a fork that wants to run the mechanism for its own users.
 
@@ -11,7 +13,7 @@ Three dedicated containers (one process each — the idiomatic Docker layout):
 
 ```
 Internet ─:53──────> [dnsdist] ──> pdns:5300         anti-amplification + DNS rate-limit
-Internet ─:80/:443─> [caddy] ┬─ api.{domain} ──────> pdns:8081        direct PowerDNS API (compatibility)
+Internet ─:80/:443─> [caddy] ┬─ api.{domain} ──────> 410 Gone         closed, forwards nothing
                              ├─ dnsapi.{domain} ───> mw-proxy:8080 ─> pdns:8081   restricted API (0.2.0+)
                              ├─ updates.{domain} ──> mw-proxy:8080 ─> GitHub      release relay + version census (0.3.0+)
                              ├─ metrics.{domain} ──> mw-proxy:8080 ─> umami   session census (0.3.0+)
@@ -46,7 +48,8 @@ The MoonlightWeb server itself is **not** in this stack. A legacy instance talks
 to this DNS box over the REST API (`MW_PDNS_URL` + `MW_PDNS_TOKEN`) to keep its
 pre-retirement subdomain `{uniqueId}.{MW_DOMAIN}` alive; a fresh install never
 calls it. This stack only bootstraps the parent zone, the nameserver glue, the
-`api.{MW_DOMAIN}` host and the `www` record for the presentation site.
+service hosts (`stream.`, `dnsapi.`, `updates.`, ...) and the `www` record for the
+presentation site.
 
 ## Presentation website
 
@@ -346,6 +349,40 @@ address, cookie, identifier, User-Agent string, language, referrer or picture.
 To turn the count on, add a website `MoonlightWeb MWSR measures` in Umami, append
 `MW_UMAMI_MWSR_WEBSITE_ID=<id>` to `.env`, then
 `docker compose up -d --force-recreate mw-proxy`. The startup log names the website.
+
+## Feedback relay
+
+"Send feedback", in an instance's server settings, lets its owner write to the
+moderators. The instance (never the browser, never a guest) asks
+`/v1/feedback/challenge` on `stream.{MW_DOMAIN}`, waits at least 5 s, solves a
+small proof of work, and posts the message, an optional e-mail and, if the box is
+ticked, its version, edition and OS family to `/v1/feedback`. `mw-feedback`
+(`mw-feedback/main.go`) posts that to a private Discord channel.
+
+- **The webhook** is `MW_FEEDBACK_WEBHOOK` in `.env`, given to `mw-feedback` alone.
+  It is never in the app, this repository or a log. Empty = feedback off (503).
+  If it leaks: regenerate it in Discord, replace it in `.env`, then
+  `docker compose up -d --no-deps mw-feedback`.
+- **Kept:** nothing here. No volume, read-only root; the log says "sent", "cap
+  reached" or Discord's status code, never a message, an e-mail or an address.
+  The message stays in Discord until a moderator deletes it. Deleting what has
+  been handled, and anything older than the period the app announces, is done
+  by hand.
+- **Bounded:** 3 messages and 10 challenges per subscriber per hour (Caddy, in
+  memory, no access log), then `MW_FEEDBACK_MAX_PER_HOUR` / `_PER_DAY` for
+  everybody (30 / 100). When Discord answers 429 the instance is told
+  "unavailable": no queue, no retry.
+- **Isolated:** its own network (`mwfeedback`), shared with Caddy only.
+- **Staging:** the dev project runs its own copy (`mw-dev-feedback`), reached as
+  `stream.dev.{MW_DOMAIN}/v1/feedback`. Its `.env` holds no webhook (503) or a
+  test webhook of a test channel, never production's.
+
+First deployment: add `MW_FEEDBACK_WEBHOOK=…` to `.env` before moving to the
+tag that brings the relay. `deploy-prod.sh` then rebuilds Caddy (the routes are in
+`stream.caddy`, copied into its image; the rendezvous is held around the restart
+as usual) and `mw-feedback`, each `--no-deps`; recreating Caddy also joins it to
+the new `mwfeedback` network. `docker compose logs mw-feedback` says
+"feedback ON" or "feedback OFF".
 
 ## Linux package repository (APT + DNF)
 
@@ -655,6 +692,7 @@ for a in "$V4" "[$V6]"; do
     printf '%s via %s: ' "$h" "$a"
     sh mw-rendezvous/smoke.sh "https://$h" --resolve "$h:443:$a" | tail -1
   done
+  # api.$D answers 410: it is closed and forwards nothing.
   for h in $D www.$D api.$D dnsapi.$D updates.$D metrics.$D stats.$D packages.$D; do
     printf '%-28s %-24s ' "$h" "$a"
     curl -sS -o /dev/null -m 10 --resolve "$h:443:$a" -w '%{http_code}\n' "https://$h/"
@@ -796,7 +834,7 @@ deploy/powerdns/
 │   ├── main.go              # least-privilege filtering gateway (stdlib only)
 │   ├── update.go            # release relay + installed-version census (0.3.0+)
 │   ├── session.go           # session census: the shape of a stream (0.3.0+)
-│   ├── errorlog.go          # error reports: scrubbed lines kept a day per file (0.4.4+)
+│   ├── errorlog.go          # error reports: scrubbed lines kept a day per file (0.5.0+)
 │   ├── umami.go             # the one place that posts to Umami
 │   ├── main_test.go         # filter + ownership unit tests
 │   ├── update_test.go       # relay cache, fallback and event-sanitising tests
@@ -943,8 +981,9 @@ record to give your registrar (see *Register the nameserver* below).
 
 ## TLS — automatic Let's Encrypt or your own files
 
-Caddy manages the certificate for `api.{MW_DOMAIN}`. **User-supplied files take
-priority** over automatic issuance.
+Caddy manages the certificate of every host. **User-supplied files take
+priority** over automatic issuance for `api.{MW_DOMAIN}`, the only host that uses
+them; every other host always gets its own Let's Encrypt certificate.
 
 ### Default — automatic Let's Encrypt
 
@@ -967,7 +1006,7 @@ MW_TLS_KEY=
 > shows `DNS problem: SERVFAIL … the domain's nameservers may be malfunctioning`
 > or a query timeout, and browsers get `ERR_SSL_PROTOCOL_ERROR` / TLS alert 80.
 >
-> Once `dig +short api.{MW_DOMAIN} @8.8.8.8` returns your VM's IP, reissue:
+> Once `dig +short stream.{MW_DOMAIN} @8.8.8.8` returns your VM's IP, reissue:
 >
 > ```bash
 > cd deploy/powerdns
@@ -1012,7 +1051,7 @@ this machine. DNS needs both UDP and TCP.
 | 53   | UDP      | dnsdist   | Resolvers query your zone — primary path |
 | 53   | TCP      | dnsdist   | Fallback for truncated responses, DNSSEC |
 | 80   | TCP      | caddy     | Let's Encrypt HTTP-01 challenge + HTTP→HTTPS redirect |
-| 443  | TCP      | caddy     | `api.{MW_DOMAIN}` REST API + presentation site (`{MW_DOMAIN}`/`www`) + `stats.{MW_DOMAIN}` analytics |
+| 443  | TCP      | caddy     | presentation site (`{MW_DOMAIN}`/`www`), `stream.`, `dnsapi.`, `updates.`, `metrics.`, `packages.`, `stats.`; `api.` answers 410 |
 | 3478 | UDP      | coturn    | STUN — hosts and browsers discover their public address (primary path) |
 | 3478 | TCP      | coturn    | STUN for clients on a network that blocks UDP |
 
@@ -1078,8 +1117,8 @@ The ownership store persists in the `mwproxy_data` volume
 no usable credential. Rebuilding the stack keeps it.
 
 > **Endpoints.** MoonlightWeb registers through the restricted `dnsapi.`
-> gateway. A direct `api.` → pdns route is also present for backward
-> compatibility and is retired in a later release.
+> gateway, the only route to the PowerDNS API. `api.` answers 410 Gone and
+> forwards nothing.
 
 ## Retiring the sub-domains
 
@@ -1089,7 +1128,7 @@ they are not the same one:
 | When | What happens | What does not |
 |---|---|---|
 | **The day 0.3.0 is published** | No NEW sub-domain can be created | Every existing one keeps resolving, updating and renewing |
-| **February 2027** | The service stops | — |
+| **January 2027** | The service stops | Each sub-domain keeps working until its current certificate expires |
 
 The first date is this switch, in `.env`:
 
@@ -1122,8 +1161,9 @@ become one.
 - **DNS amplification / flood** — dnsdist drops clients over ~50 qps
   (`MaxQPSIPRule`, tunable in `dnsdist/dnsdist.conf`) and forces `ANY` to TCP.
   PowerDNS keeps `disable-axfr`, `version-string=anonymous` and the VM hardening.
-- **API brute-force** — Caddy throttles `api.{MW_DOMAIN}` to 60 req/min per IP
-  (`caddy-ratelimit`, tunable in `caddy/Caddyfile.tmpl`) on top of the API key.
+- **API rate limit** — Caddy throttles `dnsapi.{MW_DOMAIN}` to 60 req/min per
+  subscriber (an IPv4 address or an IPv6 /64; `caddy-ratelimit`, tunable in
+  `caddy/Caddyfile.tmpl`) on top of the restricted key.
 - **Least privilege** — `pdns` runs as a **non-root** user with `cap_drop: ALL`
   (its ports are non-privileged); `dnsdist`/`caddy` keep only `NET_BIND_SERVICE`.
   All three set `no-new-privileges` and `pids_limit` / `mem_limit` to contain
@@ -1144,9 +1184,8 @@ become one.
 ```bash
 # From another machine, once delegation has propagated:
 dig +short NS example.top
-dig +short api.example.top
-curl -s https://api.example.top/api/v1/servers/localhost \
-     -H "X-API-Key: $MW_PDNS_API_KEY"
+dig +short stream.example.top
+curl -s -o /dev/null -w '%{http_code}\n' https://api.example.top/   # 410: closed
 ```
 
 ## Notes

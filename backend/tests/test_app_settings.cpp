@@ -3,6 +3,7 @@
  */
 #include "test_framework.h"
 #include "server/AppSettings.h"
+#include "common/Edition.h"
 #include "common/Logger.h"
 #include "common/Edition.h"
 
@@ -145,7 +146,7 @@ void run_app_settings_tests()
     CHECK_EQ(s.debugDevStandardPorts(), false); // and so is this one
     CHECK_EQ(s.debugIceMuxRefuse(), false);     // and this one
     // The streams' shared ports and the router's TCP 443, on by default since
-    // 0.4.4 on the systems where a real stream on them has been seen. What the
+    // 0.5.0 on the systems where a real stream on them has been seen. What the
     // file says wins, and what is not a boolean asks for nothing.
     for (const bool onByDefault : {false, true}) {
         CHECK_EQ(AppSettings::iceUdpMuxChoice(QJsonValue(QJsonValue::Undefined), onByDefault),
@@ -658,44 +659,40 @@ void run_app_settings_tests()
         CHECK(!s.readAll().contains("ice_tcp_443"));
     }
 
-    // The admin page's boxes of the router's ports (setRouterSwitches): a
+    // The admin page's box of the router's ports (setRouterSwitches): a
     // ticked box on a system whose default is on takes its key out of the
     // file, so it stays unseeded; an unticked one writes false; elsewhere a
     // ticked one writes true. UPnP is written as asked. What is not asked is
-    // left as it is.
+    // left as it is, "ice_tcp_443" always: no switch writes it any more.
     {
         using RS = AppSettings::RouterSwitches;
         CHECK_EQ(AppSettings::sharedPortsByDefault(), sharedByDefault);
         for (const bool onByDefault : {true, false}) {
-            QJsonObject obj{{"other", 7}};
-            AppSettings::applyRouterSwitches(obj, RS{std::nullopt, false, false}, onByDefault);
+            QJsonObject obj{{"other", 7}, {"ice_tcp_443", false}};
+            AppSettings::applyRouterSwitches(obj, RS{std::nullopt, false}, onByDefault);
             CHECK(obj.value("ice_udp_mux").isBool() && !obj.value("ice_udp_mux").toBool());
-            CHECK(obj.value("ice_tcp_443").isBool() && !obj.value("ice_tcp_443").toBool());
-            AppSettings::applyRouterSwitches(obj, RS{std::nullopt, true, std::nullopt},
-                                             onByDefault);
+            AppSettings::applyRouterSwitches(obj, RS{std::nullopt, true}, onByDefault);
             if (onByDefault)
                 CHECK(!obj.contains("ice_udp_mux"));
             else
                 CHECK(obj.value("ice_udp_mux") == QJsonValue(true));
-            CHECK(obj.value("ice_tcp_443") == QJsonValue(false)); // not asked: kept
-            AppSettings::applyRouterSwitches(obj, RS{false, std::nullopt, true}, onByDefault);
+            AppSettings::applyRouterSwitches(obj, RS{false, std::nullopt}, onByDefault);
             CHECK(obj.value("upnp_enabled") == QJsonValue(false));
-            if (onByDefault)
-                CHECK(!obj.contains("ice_tcp_443"));
-            else
-                CHECK(obj.value("ice_tcp_443") == QJsonValue(true));
+            CHECK(obj.value("ice_tcp_443") == QJsonValue(false)); // typed by hand: kept
             CHECK(obj.value("other") == QJsonValue(7));
             CHECK(!obj.contains("debug_dev_standard_ports"));
             CHECK(!obj.contains("debug_ice_mux_refuse"));
         }
         // Through the file: untick then tick again leaves no key behind on a
-        // system whose default is on, and the getters follow.
-        s.setRouterSwitches(RS{std::nullopt, false, false});
-        CHECK(!s.iceUdpMux() && !s.iceTcp443());
-        s.setRouterSwitches(RS{std::nullopt, true, true});
-        CHECK(s.iceUdpMux() && s.iceTcp443());
+        // system whose default is on, and the getter follows. Absent, the key
+        // of 443 says what the system's default says.
+        s.setRouterSwitches(RS{std::nullopt, false});
+        CHECK(!s.iceUdpMux());
+        s.setRouterSwitches(RS{std::nullopt, true});
+        CHECK(s.iceUdpMux());
         CHECK_EQ(s.readAll().contains("ice_udp_mux"), !sharedByDefault);
-        CHECK_EQ(s.readAll().contains("ice_tcp_443"), !sharedByDefault);
+        CHECK(!s.readAll().contains("ice_tcp_443"));
+        CHECK_EQ(s.iceTcp443(), sharedByDefault);
     }
 
     // keyboard_layout_fidelity: three values, "auto" by default. A boolean from
@@ -1254,5 +1251,58 @@ void run_app_settings_tests()
             b.setHttpPort(83); // starts from the defaults
             CHECK_EQ(b.httpPort(1), quint16(83));
         }
+    }
+
+    SECTION("AppSettings: one Debug box, and the old verbose_logs still turns it on");
+    {
+        const QString dir = tmp.path() + "/diag";
+        QDir().mkpath(dir);
+        AppSettings d;
+        d.m_FilePath = dir + "/settings.json";
+        const bool edition = mw::edition::isDevBuild();
+        auto write = [&](const QJsonObject& obj) {
+            QFile f(d.m_FilePath);
+            CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QJsonDocument(obj).toJson());
+            f.close();
+        };
+        auto read = [&]() {
+            QFile f(d.m_FilePath);
+            CHECK(f.open(QIODevice::ReadOnly));
+            return QJsonDocument::fromJson(f.readAll()).object();
+        };
+
+        // Neither key: the edition's default, and no second default behind it.
+        write(QJsonObject{});
+        CHECK_EQ(d.debugMode(), edition);
+        // Only the old key: it is what this file asked for.
+        write(QJsonObject{{"verbose_logs", true}});
+        CHECK(d.debugMode());
+        write(QJsonObject{{"verbose_logs", false}});
+        CHECK_EQ(d.debugMode(), edition);
+        // Both keys: either one on is on.
+        write(QJsonObject{{"debug_mode", false}, {"verbose_logs", true}});
+        CHECK(d.debugMode());
+        write(QJsonObject{{"debug_mode", true}, {"verbose_logs", false}});
+        CHECK(d.debugMode());
+        write(QJsonObject{{"debug_mode", false}, {"verbose_logs", false}});
+        CHECK(!d.debugMode());
+        // A DEV tester's unticked box holds: the old key's absence adds nothing.
+        write(QJsonObject{{"debug_mode", false}});
+        CHECK(!d.debugMode());
+
+        // Saving the box leaves one key, and the rest of the file as it was.
+        write(QJsonObject{{"debug_mode", false}, {"verbose_logs", true}, {"http_port", 81}});
+        d.setDebugMode(false);
+        QJsonObject saved = read();
+        CHECK(!saved.contains("verbose_logs"));
+        CHECK_EQ(saved.value("debug_mode").toBool(true), false);
+        CHECK_EQ(saved.value("http_port").toInt(), 81);
+        CHECK(!d.debugMode());
+        d.setDebugMode(true);
+        saved = read();
+        CHECK(saved.value("debug_mode").toBool(false));
+        CHECK(!saved.contains("verbose_logs"));
+        CHECK(d.debugMode());
     }
 }

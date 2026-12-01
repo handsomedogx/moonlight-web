@@ -492,7 +492,7 @@
         "gone": "This request has expired or was already answered. The device shows a new code by itself: scan it again.",
         "notAllowed": "Only the administrator can let this device in.",
         "notAllowedShort": "This browser cannot let this device in. Ask this server's administrator.",
-        "reappairNeeded": "This device was paired before version 0.4.4. Pair it again to be able to let a TV in.",
+        "reappairNeeded": "This device was paired before version 0.5.0. Pair it again to be able to let a TV in.",
         "shortHint": "You are not the administrator: this TV will be let in for {{hours}} h, until {{until}}.",
         "shortHintEarlier": "It will be signed out earlier if this device signs out. The administrator is told and can revoke it.",
         "shortApprove": "Let in for {{hours}} h"
@@ -801,7 +801,6 @@
         "internet": "Internet",
         "enableInternet": "Enable Internet Access",
         "sharedPortsBox": "One shared port for streams",
-        "tcp443Box": "Also through TCP 443",
         "sharedPortsRestartWaiting": "The server restarts to apply this once no stream is running.",
         "sharedPortsRestarting": "The server is restarting to apply this…",
         "sharedPortsConfirm": "Applying this restarts the server. This page reconnects by itself; a stream in progress is not cut, the restart waits for it to end.",
@@ -948,13 +947,9 @@
         "hostAppImageUnreadable": "This image could not be read.",
         "hostAppsSaveFailed": "Failed to save: {{message}}",
         "debugMode": "Debug mode",
-        "debugModeDesc": "Shows the options of a debug build, such as the video enhancement shader list, and sends every browser's console to the server's logs: the browser side of a problem ends up in the downloaded logs too.",
-        "debugModeOn": "Debug mode on: pages opened from now on send their console",
+        "debugModeDesc": "Shows the options of a debug build, such as the video enhancement shader list, and records everything a bug report needs: every browser's whole console, the detailed lines the logs normally leave out, and those of the network libraries. The logs grow much faster.",
+        "debugModeOn": "Debug mode on: pages opened from now on send their whole console",
         "debugModeOff": "Debug mode off",
-        "verboseLogs": "Verbose logs",
-        "verboseLogsDesc": "Keeps the detailed lines the logs normally leave out, adds those of the network libraries, and has browsers print their stream diagnostics. The logs grow much faster.",
-        "verboseLogsOn": "Verbose logs on",
-        "verboseLogsOff": "Verbose logs off",
         "setByCommandLine": "On for this run: the server was started with {{flag}}.",
         "logs": "Logs",
         "logsDesc": "The latest log of each kind (server, last stream, browsers…) in one .zip, to attach to an email or a GitHub issue. To protect your privacy and keep the logs safe to share, PINs, keys and links to this instance are taken out first, and IP addresses, machine and user names replaced.",
@@ -978,6 +973,22 @@
         "accessPasswordMismatch": "Passwords do not match.",
         "accessPasswordRevoke": "This will disconnect all sessions signed in with the access password. Continue?",
         "accessPasswordSaved": "Access settings saved"
+    },
+    "feedback": {
+        "title": "Feedback",
+        "desc": "Tell the MoonlightWeb team what works and what doesn't. Read by the moderators only.",
+        "open": "Send feedback",
+        "dialogTitle": "Send feedback",
+        "message": "Message",
+        "email": "Email (optional, so we can reply)",
+        "includeVersion": "Include version ({{details}})",
+        "notice": "Sent to the MoonlightWeb team through our server, and read by the moderators in a private Discord channel. Discord hosts it; it is deleted once handled, within 12 months at most. To have it deleted, ask by replying to our email or on Discord.",
+        "privacy": "Privacy",
+        "send": "Send",
+        "sending": "Sending…",
+        "sent": "Thanks, your message was sent",
+        "rateLimited": "Too many messages, try again in an hour",
+        "unavailable": "Feedback is unavailable right now"
     },
     "stream": {
         "stop": "Stop",
@@ -1122,13 +1133,13 @@
         "micUnmute": "Unmute my microphone",
         "micDenied": "Microphone blocked: allow it for this site in the browser to send your voice.",
         "micError": "Your microphone could not be opened.",
-        "micUnavailable": "Microphone not sent: {{why}}.",
         "micStartsOff": "Microphone off: click 🎤 or press {{combo}} to talk.",
         "micDeviceMissing": "The chosen microphone was not found: using the system microphone.",
         "micOn": "Microphone on",
         "micOff": "Microphone off",
         "unmute": "Unmute",
         "gamingExitTitle": "Exit mouse gaming mode",
+        "gamingExitShort": "Exit",
         "gamingExitDesc": "release mouse & leave fullscreen",
         "closeOverlay": "Hide",
         "mouseMode": "Mouse mode: {{mode}}",
@@ -1479,5 +1490,8 @@
         "action": "Buy me a coffee",
         "hideToggle": "Hide Buy me a coffee in the app",
         "tooltip": "Support MoonlightWeb"
+    },
+    "handoff": {
+        "reopen": "This link has already been used or has expired. Open MoonlightWeb again from the taskbar."
     }
 }

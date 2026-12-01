@@ -16,6 +16,7 @@
  */
 
 #include "RouterPortAllocator.h"
+#include "AllowedPorts.h"
 #include "BoundedRun.h"
 #include "RouterHoles.h"
 #include "PortIdentity.h"
@@ -52,6 +53,15 @@ public:
     {}
 
     QString lanAddress() const override { return QString::fromStdString(m_Client->lanAddress()); }
+
+    QString addressNow() const override
+    {
+        return QString::fromStdString(m_Client->addressTowardsGateway());
+    }
+
+    /// The gateway found again, from the address this machine has now
+    /// (RouterPortCore::followAddress()): the policy talks to it from here on.
+    void setClient(UPNPClient* client) { m_Client = client; }
 
     bool add(uint16_t externalPort, uint16_t internalPort, uint32_t leaseSec,
              const QString& description, const QString& protocol) override
@@ -148,11 +158,51 @@ QString holeName(const mw::routerholes::Hole& hole)
         .arg(what);
 }
 
+/// What became of an entry an earlier run left under an address this machine
+/// had before. The LAN address it was noted under is said; never a public
+/// address, never the tag.
+void logSweptFormer(const mw::routerholes::Hole& hole, const RouterPortCore::SweepResult& result)
+{
+    using Swept = RouterPortCore::Swept;
+    const QString name = holeName(hole);
+    switch (result.outcome) {
+    case Swept::RemovedFormer:
+        Logger::info(
+            QStringLiteral("[UPNP] Left at an old address: %1 at %2 removed from the router")
+                .arg(name, hole.lan));
+        break;
+    case Swept::Stayed:
+        Logger::warning(QStringLiteral("[UPNP] Left at an old address: %1 at %2 could not be taken "
+                                       "off: it stays until the next start")
+                            .arg(name, hole.lan));
+        break;
+    case Swept::NotOurs:
+        Logger::info(QStringLiteral("[UPNP] Left at an old address: %1 now has another %2 on the "
+                                    "router — left as it is")
+                         .arg(name, result.detail));
+        break;
+    case Swept::Gone:
+        Logger::info(QStringLiteral("[UPNP] Left at an old address: %1 is no longer on the router "
+                                    "— nothing to take off")
+                         .arg(name));
+        break;
+    default:
+        Logger::info(QStringLiteral("[UPNP] Left at an old address: the router does not say what "
+                                    "%1 is — left as it is, asked again at the next start")
+                         .arg(name));
+        break;
+    }
+}
+
 /// What became of an entry an earlier run left on the router. Every removal
 /// is said; so is every entry that was looked at and left.
 void logSwept(const mw::routerholes::Hole& hole, const RouterPortCore::SweepResult& result)
 {
     using Swept = RouterPortCore::Swept;
+    if (result.former) {
+        logSweptFormer(hole, result);
+        return;
+    }
     const QString name = holeName(hole);
     switch (result.outcome) {
     case Swept::Removed:
@@ -213,6 +263,8 @@ void logSwept(const mw::routerholes::Hole& hole, const RouterPortCore::SweepResu
         Logger::info(QStringLiteral("[UPNP] Left by an earlier run: %1 is held again by this run")
                          .arg(name));
         break;
+    // Only ever of a line noted under another address: logSweptFormer()
+    case Swept::RemovedFormer: break;
     }
 }
 
@@ -250,6 +302,10 @@ QString skipLine(const RouterPortCore::Skipped& s)
         return QStringLiteral("%1 (kept pointed at %2 after our write)").arg(s.port).arg(s.owner);
     case RouterPortCore::SkipReason::OtherInstallation:
         return QStringLiteral("%1 (another installation's on this machine)").arg(s.port);
+    case RouterPortCore::SkipReason::FormerStays:
+        return QStringLiteral("%1 (this host's old address %2: not taken off)")
+            .arg(s.port)
+            .arg(s.owner);
     }
     return QString::number(s.port);
 }
@@ -296,7 +352,10 @@ public:
         m_Upnp = std::move(upnp);
         m_Gateway = std::make_unique<UpnpGatewayAdapter>(m_Upnp.get());
         m_Core = std::make_unique<RouterPortCore>(*m_Gateway, &portIsFree);
-        m_Core->setPreviousLanAddress(startup.previousLan);
+        // A DHCP lease that renumbers this machine under a running server:
+        // the router is looked for again from the new address before any
+        // hole is written (RouterPortCore::followAddress())
+        m_Core->setRediscover([this]() { return rediscover(); });
         // What this host writes on the router is noted, so that what a run
         // that was killed left there can be taken back (RouterHoles.h). Opened
         // once: its lock is this process's for as long as it lives.
@@ -369,10 +428,12 @@ public:
         // Numbers only, never which of this machine's addresses was seen
         if (m_Record)
             Logger::info(QStringLiteral("[UPNP] Sweep: %1 line(s) to look at, of %2; %3 noted "
-                                        "under another address, %4 held by this run")
+                                        "under another address (%4 of them looked at), %5 held by "
+                                        "this run")
                              .arg(m_Sweep.size())
                              .arg(count.lines)
                              .arg(count.elsewhere)
+                             .arg(count.former)
                              .arg(count.held));
         if (!m_Sweep.isEmpty())
             QMetaObject::invokeMethod(this, [this]() { sweepFirst(); }, Qt::QueuedConnection);
@@ -409,6 +470,7 @@ public:
         if (!m_Core || m_Sweep.isEmpty()) return;
         const mw::routerholes::Hole hole = m_Sweep.takeFirst();
         logSwept(hole, m_Core->sweep(hole));
+        tellStale();
         if (!m_Sweep.isEmpty())
             QMetaObject::invokeMethod(this, [this]() { sweepNext(); }, Qt::QueuedConnection);
         else
@@ -428,7 +490,16 @@ public:
     {
         RouterPortCore::Result result;
         // Queued before the process began to quit, run after: nothing new.
-        if (m_Core && !closing()) result = m_Core->claim(request);
+        if (m_Core && !closing()) {
+            // Towards the address this machine has now, should it have moved
+            followAddress(false);
+            if (m_Core->addressMoved())
+                Logger::warning(QStringLiteral("[UPNP] This machine's address on the router's LAN "
+                                               "changed and the router was not found again from "
+                                               "the new one: no hole is asked for until it is"));
+            result = m_Core->claim(request);
+            tellStale();
+        }
         QMetaObject::invokeMethod(
             m_Owner, [o = m_Owner, token, result]() { o->onClaimed(token, result); },
             Qt::QueuedConnection);
@@ -446,10 +517,65 @@ public:
             m_Owner, [o = m_Owner, ip]() { o->onAddressChanged(ip); }, Qt::QueuedConnection);
     }
 
+    /// A renumbering of this machine under the running server is followed
+    /// (RouterPortCore::followAddress()); the holes it could not move are
+    /// told to the main thread as lost.
+    void followAddress(bool again)
+    {
+        const QList<RouterPortCore::Lost> lost = m_Core->followAddress(again);
+        if (!lost.isEmpty())
+            QMetaObject::invokeMethod(
+                m_Owner, [o = m_Owner, lost]() { o->onRenewed(lost); }, Qt::QueuedConnection);
+    }
+
+    /// The router is looked for again from the address this machine has now.
+    /// The client of before is kept until a new one answers.
+    bool rediscover()
+    {
+        Logger::info(QStringLiteral("[UPNP] This machine's address on the router's LAN is not the "
+                                    "one the router was found from: looking for it again"));
+        auto upnp = std::make_unique<UPNPClient>();
+        if (!upnp->discover(2000)) {
+            Logger::warning(QStringLiteral("[UPNP] This machine's address on the router's LAN "
+                                           "changed, and the router does not answer from the new "
+                                           "one: no hole is renewed until it does"));
+            return false;
+        }
+        const QString lan = QString::fromStdString(upnp->lanAddress());
+        m_Gateway->setClient(upnp.get());
+        m_Upnp = std::move(upnp);
+        QMetaObject::invokeMethod(
+            m_Owner, [o = m_Owner, lan]() { o->onLanMoved(lan); }, Qt::QueuedConnection);
+        return true;
+    }
+
+    /// Whether the router keeps an entry this installation wrote under an
+    /// address this machine had before (RouterPortCore::formerStays()): told
+    /// to the main thread when it changes, for the admin page, and said once
+    /// per start, without an address.
+    void tellStale()
+    {
+        if (!m_Core) return;
+        const bool stays = m_Core->formerStays();
+        if (stays && !m_StaleSaid) {
+            m_StaleSaid = true;
+            Logger::warning(QStringLiteral("[UPNP] The router keeps an entry this installation "
+                                           "wrote under an address this machine no longer has, "
+                                           "and will not remove it: it has to be removed on the "
+                                           "router itself"));
+        }
+        if (stays == m_StaleTold) return;
+        m_StaleTold = stays;
+        QMetaObject::invokeMethod(
+            m_Owner, [o = m_Owner, stays]() { o->onStale(stays); }, Qt::QueuedConnection);
+    }
+
     void renew()
     {
         if (!m_Core || closing()) return;
+        followAddress(true);
         const QList<RouterPortCore::Lost> lost = m_Core->renew();
+        tellStale();
         if (m_Core->renewFailures() == 2 && m_Core->leaseSec() == 0)
             Logger::warning(QStringLiteral("[UPNP] Renewal failed twice — switching to permanent "
                                            "mappings"));
@@ -489,6 +615,12 @@ public:
         // taken off, asked for, or left alone for now. A run it begins does
         // not end here: its dials are made elsewhere (dialled443()).
         now.leaseSec = m_Core->leaseSec();
+        m_Last443 = now;
+        // This machine's address moved and the router was not found again
+        // from the new one: every write would name the address it had, which
+        // may be another machine's by now. Until it is found, 443 is as with
+        // a switch off: an entry held is taken off, nothing is asked for.
+        if (m_Core->addressMoved()) ask = false;
         said443(m_Guard443->look(now, ask, monotonicMs()));
     }
 
@@ -498,6 +630,11 @@ public:
     {
         // Quitting: the run was given up with the release, its entry with it.
         if (!m_Guard443 || closing()) return;
+        // The address moved since the run began (look443()): the run is given
+        // up before its next step writes anything, and this answer is then
+        // dropped as one of a run given up
+        if (m_Core && m_Core->addressMoved())
+            said443(m_Guard443->look(m_Last443, false, monotonicMs()));
         said443(m_Guard443->dialled(run, result, monotonicMs()));
     }
 
@@ -512,16 +649,27 @@ public:
                 Logger::info(QStringLiteral("[UPNP] ") + line.text);
         }
         const quint16 leadsTo = m_Guard443->leadsTo();
-        const bool refused = m_Guard443->formerRefused();
+        // An entry of this installation's the router will not remove, at
+        // this address or an earlier one: the admin page says so
+        const bool refused = m_Guard443->removalRefused();
+        // The last look made, and whether the guard is still at it: a run
+        // under way, or a look that waits for the sweep
+        const uint32_t look = m_Last443.look;
+        const bool busy = m_Guard443->running() || m_Waiting443.waits();
         QMetaObject::invokeMethod(
-            m_Owner, [o = m_Owner, leadsTo, refused]() { o->onTcp443(leadsTo, refused); },
+            m_Owner,
+            [o = m_Owner, leadsTo, refused, look, busy]() {
+                o->onTcp443(leadsTo, refused, look, busy);
+            },
             Qt::QueuedConnection);
     }
 
     void renew(uint16_t externalPort)
     {
         if (!m_Core || closing()) return;
+        followAddress(false);
         const QList<RouterPortCore::Lost> lost = m_Core->renew(externalPort);
+        tellStale();
         if (lost.isEmpty()) return;
         QMetaObject::invokeMethod(
             m_Owner, [o = m_Owner, lost]() { o->onRenewed(lost); }, Qt::QueuedConnection);
@@ -618,6 +766,12 @@ private:
     /// The lines of the record still to be looked at.
     QList<mw::routerholes::Hole> m_Sweep;
     QTimer* m_Renew = nullptr;
+    /// What the main thread was last told of RouterPortCore::formerStays().
+    bool m_StaleTold = false;
+    /// Said once per start.
+    bool m_StaleSaid = false;
+    /// What TCP 443 was last looked at with (look443()).
+    mw::tcp443::Situation m_Last443;
 };
 
 // ── The main-thread façade ──────────────────────────────────────────────────
@@ -770,12 +924,13 @@ void RouterPortAllocator::consider443()
     // The router may be asked while UPnP and Internet Access are on. Off, an
     // entry that is held is taken back, as every hole is, and nothing else.
     const bool ask = enabled();
-    // The shared ports as they run (setStreamMux), not as the file now asks:
-    // the box of the shared ports takes effect at the next start, router
-    // included; the box of 443 at once.
-    now.wanted = ask && !mw::edition::lanOnly() && !mw::portidentity::devPorts() &&
-                 static_cast<bool>(m_MuxHolds) && m_Settings->iceTcpPassive() &&
-                 m_Settings->iceTcp443();
+    // Wanted while every switch it takes is on AND a browser needs it now
+    // (need443(), Tcp443Demand). A switch that went off ends the demand: a
+    // browser has to ask again once it is back on.
+    const bool allowed = tcp443Allowed();
+    if (!allowed && m_Demand443.off()) armGrace443();
+    now.wanted = allowed && m_Demand443.wanted();
+    now.look = ++m_Look443;
     if (m_PublicAddress) now.publicAddress = m_PublicAddress();
     // Where it would lead: the shared block port, once the router forwards it
     // in TCP. The worker fills in what only it can ask (the router's own
@@ -786,9 +941,34 @@ void RouterPortAllocator::consider443()
         m_Worker, [w = m_Worker, now, ask]() { w->tcp443(now, ask); }, Qt::QueuedConnection);
 }
 
-void RouterPortAllocator::onTcp443(quint16 leadsTo, bool staleRemovalRefused)
+void RouterPortAllocator::onLanMoved(const QString& lanIp)
+{
+    if (lanIp == m_LanIp) return;
+    m_LanIp = lanIp;
+    Logger::info(QStringLiteral("[UPNP] The router now sees this host at %1").arg(lanIp));
+    // The address the remembered ports are obtained under, from now on
+    m_Settings->setRouterLanIp(lanIp);
+}
+
+void RouterPortAllocator::onStale(bool refused)
+{
+    m_StaleRefused = refused;
+}
+
+void RouterPortAllocator::onTcp443(quint16 leadsTo, bool staleRemovalRefused, uint32_t look,
+                                   bool busy)
 {
     m_Tcp443Refused = staleRemovalRefused;
+    // What the guard made of the ask, once it has looked since and is done:
+    // held, or not (not asked again for a while, and what a run may have
+    // left is taken off by the look that follows)
+    if (!busy && look >= m_Opening443 && m_Demand443.settled(leadsTo != 0, monotonicMs())) {
+        if (leadsTo == 0)
+            Logger::info(QStringLiteral("[UPNP] TCP 443: not held, not asked for again for %1 s")
+                             .arg(mw::tcp443::Demand::kRetryMs / 1000));
+        consider443();
+    }
+    armGrace443();
     if (leadsTo == m_Tcp443Port) return;
     m_Tcp443Port = leadsTo;
     emit tcp443Changed(leadsTo);
@@ -846,6 +1026,11 @@ QString RouterPortAllocator::refusal()
     if (!enabled()) return QStringLiteral("UPnP is off");
     ensureStarted();
     if (m_State == GatewayState::Missing) return QStringLiteral("no IGD");
+    // The owner's list of the ports the router may forward was refused: no
+    // hole is asked for until it is mended. What this host wrote before is
+    // still taken off (the start's sweep, a release).
+    if (mw::routerports::allowedPorts().state == mw::routerports::AllowedPorts::State::Invalid)
+        return QStringLiteral("router_ports_allowed is refused");
     return {};
 }
 
@@ -869,11 +1054,12 @@ void RouterPortAllocator::claimTunnelPort(QObject* context, Callback callback)
         return;
     }
     // A DEV identity walks its own block only (RouterPortPools.h), and forgets
-    // what it remembers from before it had one.
+    // what it remembers from before it had one. With the owner's list
+    // (router_ports_allowed), what is not of it is forgotten the same way.
     const bool dev = mw::portidentity::devPorts();
     QList<uint16_t> remembered;
     for (const quint16 p : m_Settings->rememberedTunnelPorts()) {
-        if (RouterPortCore::tunnelPortAllowed(dev, p))
+        if (RouterPortCore::tunnelPortAsked(dev, p))
             remembered.append(p);
         else
             m_Settings->forgetTunnelPort(p);
@@ -961,7 +1147,7 @@ void RouterPortAllocator::claimMuxPort(int which, uint16_t current,
     QList<uint16_t> first;
     if (current != 0) first.append(current);
     if (const quint16 remembered = m_Settings->rememberedMuxPort(which)) {
-        if (!RouterPortCore::muxPortAllowed(dev, which, remembered))
+        if (!RouterPortCore::muxPortAsked(dev, which, remembered))
             m_Settings->forgetMuxPort(which);
         else if (!first.contains(remembered))
             first.append(remembered);
@@ -1129,9 +1315,81 @@ void RouterPortAllocator::releaseMuxPort(int which)
                      .arg(claim.external));
 }
 
-void RouterPortAllocator::tcp443SwitchChanged()
+bool RouterPortAllocator::tcp443Allowed() const
 {
+    // The shared ports as they run (setStreamMux), not as the file now asks:
+    // the box of the shared ports takes effect at the next start, router
+    // included; the key of 443 at once.
+    // With the owner's list of the ports the router may forward
+    // (router_ports_allowed), valid or not, 443 is never one of them.
+    mw::tcp443::Switches s;
+    s.guard = m_Probe443 != nullptr;
+    s.router = enabled() && !mw::edition::lanOnly();
+    s.devPorts = mw::portidentity::devPorts();
+    s.sharedPorts = static_cast<bool>(m_MuxHolds);
+    s.tcpPassive = m_Settings->iceTcpPassive();
+    s.tcp443 = m_Settings->iceTcp443();
+    s.portList = mw::routerports::allowedPorts().defined();
+    return mw::tcp443::allowedBy(s);
+}
+
+void RouterPortAllocator::need443(mw::tcp443::Asker who)
+{
+    if (m_Closing.load()) return;
+    QList<mw::tcp443::Demand::Line> lines;
+    const bool asked = m_Demand443.ask(who, tcp443Allowed(), monotonicMs(), &lines);
+    for (const mw::tcp443::Demand::Line& line : std::as_const(lines))
+        Logger::warning(QStringLiteral("[UPNP] ") + line.text);
+    if (!asked) return;
+    Logger::info(QStringLiteral("[UPNP] TCP 443: a browser needs it (%1), asked for")
+                     .arg(who == mw::tcp443::Asker::Rendezvous ? QStringLiteral("tunnel")
+                                                               : QStringLiteral("stream")));
+    // What the worker says of the looks sent before this one is not about it
+    m_Opening443 = m_Look443 + 1;
+    // Bounded: an ask the guard says nothing of is given up (Demand::tick)
+    armGrace443();
     consider443();
+}
+
+void RouterPortAllocator::peer443(bool arrived)
+{
+    const uint64_t now = monotonicMs();
+    if (arrived)
+        m_Demand443.arrived(now);
+    else
+        m_Demand443.left(now);
+    armGrace443();
+}
+
+void RouterPortAllocator::armGrace443()
+{
+    const uint64_t due = m_Demand443.dueAtMs();
+    if (due == 0) {
+        if (m_Grace443) m_Grace443->stop();
+        return;
+    }
+    if (!m_Grace443) {
+        m_Grace443 = new QTimer(this);
+        m_Grace443->setSingleShot(true);
+        connect(m_Grace443, &QTimer::timeout, this, [this]() {
+            const bool opening = m_Demand443.state() == mw::tcp443::Demand::State::Opening;
+            if (m_Demand443.tick(monotonicMs())) {
+                if (opening)
+                    Logger::info(QStringLiteral("[UPNP] TCP 443: nothing came of the ask within "
+                                                "%1 min, given up; not asked for again for %2 s")
+                                     .arg(mw::tcp443::Demand::kOpeningMaxMs / 60000)
+                                     .arg(mw::tcp443::Demand::kRetryMs / 1000));
+                else
+                    Logger::info(QStringLiteral("[UPNP] TCP 443: no browser on it for %1 min, "
+                                                "taken off")
+                                     .arg(mw::tcp443::Demand::kGraceMs / 60000));
+                consider443();
+            }
+            armGrace443();
+        });
+    }
+    const uint64_t now = monotonicMs();
+    m_Grace443->start(static_cast<int>(due > now ? due - now : 0));
 }
 
 void RouterPortAllocator::switchChanged()

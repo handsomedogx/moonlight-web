@@ -10,6 +10,9 @@
 #include "server/FirstRunLink.h"
 #include "server/RequestGuard.h"
 
+#include <cstdio>
+#include <vector>
+
 namespace {
 
 using Headers = QMap<QString, QString>;
@@ -1132,6 +1135,180 @@ void run_request_guard_tests()
     CHECK(!localChannelRoute("GET", "/api/healthz"));
     CHECK(!localChannelRoute("GET", ""));
 
+    // Who the local channel lets in (localCallerVerdict), from what its server
+    // end read of the caller's token. SIDs as LocalChannel's sidText() writes them.
+    const QString serverSid = QStringLiteral("S-1-5-21-1111-2222-3333-1001");
+    const QString otherSid = QStringLiteral("S-1-5-21-1111-2222-3333-1002");
+    const QString systemSid = QStringLiteral("S-1-5-18");
+    const QString adminsSid = QStringLiteral("S-1-5-32-544");
+    const TokenGroup usersGroup{QStringLiteral("S-1-5-32-545"), kGroupEnabled};
+    // As an elevated administrator's token states it (mandatory, by default, enabled, owner)…
+    const TokenGroup adminsEnabled{adminsSid, 0x1 | 0x2 | kGroupEnabled | 0x8};
+    // …and as UAC leaves it in that administrator's other programs.
+    const TokenGroup adminsDenyOnly{adminsSid, kGroupDenyOnly};
+    auto caller = [](const QString& sid, const QList<TokenGroup>& groups) {
+        LocalCaller c;
+        c.readable = true;
+        c.sid = sid;
+        c.groups = groups;
+        c.integrityRid = kMediumIntegrity;
+        return c;
+    };
+
+    SECTION("RequestGuard — the local channel lets in the server's account, and a service its "
+            "administrators too");
+    {
+        for (bool service : {false, true}) {
+            // The server's own account, whatever its groups.
+            CHECK(localCallerVerdict(service, serverSid, adminsSid,
+                                     caller(serverSid, {usersGroup})) == LocalVerdict::Admit);
+            // Another account, with no administrators' group: never.
+            CHECK(
+                localCallerVerdict(service, serverSid, adminsSid, caller(otherSid, {usersGroup})) ==
+                LocalVerdict::StandardAccount);
+        }
+        // An administrator of this PC, for a service: elevated or not.
+        CHECK(localCallerVerdict(true, serverSid, adminsSid,
+                                 caller(otherSid, {usersGroup, adminsEnabled})) ==
+              LocalVerdict::Admit);
+        CHECK(localCallerVerdict(true, serverSid, adminsSid,
+                                 caller(otherSid, {usersGroup, adminsDenyOnly})) ==
+              LocalVerdict::Admit);
+        // Never for a server in its owner's session: its channel is that account's.
+        CHECK(localCallerVerdict(false, serverSid, adminsSid, caller(otherSid, {adminsEnabled})) ==
+              LocalVerdict::StandardAccount);
+        CHECK(localCallerVerdict(false, serverSid, adminsSid, caller(otherSid, {adminsDenyOnly})) ==
+              LocalVerdict::StandardAccount);
+        // The group stated neither enabled nor for deny only: not counted.
+        CHECK(localCallerVerdict(true, serverSid, adminsSid,
+                                 caller(otherSid, {TokenGroup{adminsSid, 0x1 | 0x2}})) ==
+              LocalVerdict::StandardAccount);
+        // A group that is not the administrators', however it is stated.
+        CHECK(localCallerVerdict(
+                  true, serverSid, adminsSid,
+                  caller(otherSid, {TokenGroup{QStringLiteral("S-1-5-32-5440"), kGroupEnabled}})) ==
+              LocalVerdict::StandardAccount);
+        // The system's own token holds the administrators, enabled: in for a
+        // service, as an administrator; a server in its owner's session, never.
+        CHECK(localCallerVerdict(true, serverSid, adminsSid, caller(systemSid, {adminsEnabled})) ==
+              LocalVerdict::Admit);
+        CHECK(localCallerVerdict(false, serverSid, adminsSid, caller(systemSid, {adminsEnabled})) ==
+              LocalVerdict::StandardAccount);
+        // A service that runs as the system: the system is its own account.
+        CHECK(localCallerVerdict(true, systemSid, adminsSid, caller(systemSid, {})) ==
+              LocalVerdict::Admit);
+        // The local service, the network service, the anonymous: accounts like any other.
+        for (const char* sid : {"S-1-5-19", "S-1-5-20", "S-1-5-7"})
+            CHECK(localCallerVerdict(true, serverSid, adminsSid,
+                                     caller(QString::fromLatin1(sid), {usersGroup})) ==
+                  LocalVerdict::StandardAccount);
+        // Text that is not the server's SID as sidText() writes it is another account.
+        CHECK(localCallerVerdict(true, serverSid, adminsSid,
+                                 caller(serverSid.toLower(), {usersGroup})) ==
+              LocalVerdict::StandardAccount);
+        // The administrators' SID not read: nobody is let in as one.
+        CHECK(localCallerVerdict(true, serverSid, QString(), caller(otherSid, {adminsEnabled})) ==
+              LocalVerdict::StandardAccount);
+        CHECK(localCallerVerdict(true, serverSid, QString(), caller(serverSid, {})) ==
+              LocalVerdict::Admit);
+    }
+
+    SECTION("RequestGuard — a sandbox is shut out of the local channel, whoever it belongs to");
+    {
+        const QList<LocalCaller> welcome = {caller(serverSid, {usersGroup}),
+                                            caller(otherSid, {usersGroup, adminsEnabled}),
+                                            caller(otherSid, {usersGroup, adminsDenyOnly})};
+        for (const LocalCaller& base : welcome) {
+            CHECK(localCallerVerdict(true, serverSid, adminsSid, base) == LocalVerdict::Admit);
+            for (quint32 level : {0x0000u, 0x1000u, 0x1FFFu}) { // untrusted, low, just below medium
+                LocalCaller c = base;
+                c.integrityRid = level;
+                CHECK(localCallerVerdict(true, serverSid, adminsSid, c) == LocalVerdict::Sandboxed);
+                CHECK(localCallerVerdict(false, serverSid, adminsSid, c) ==
+                      LocalVerdict::Sandboxed);
+            }
+            LocalCaller container = base;
+            container.appContainer = true;
+            CHECK(localCallerVerdict(true, serverSid, adminsSid, container) ==
+                  LocalVerdict::Sandboxed);
+            CHECK(localCallerVerdict(false, serverSid, adminsSid, container) ==
+                  LocalVerdict::Sandboxed);
+            LocalCaller restricted = base;
+            restricted.restricted = true;
+            CHECK(localCallerVerdict(true, serverSid, adminsSid, restricted) ==
+                  LocalVerdict::Sandboxed);
+            CHECK(localCallerVerdict(false, serverSid, adminsSid, restricted) ==
+                  LocalVerdict::Sandboxed);
+        }
+        // Above medium is no sandbox: an elevated program, the system.
+        for (quint32 level : {0x2000u, 0x2100u, 0x3000u, 0x4000u}) {
+            LocalCaller c = caller(serverSid, {});
+            c.integrityRid = level;
+            CHECK(localCallerVerdict(false, serverSid, adminsSid, c) == LocalVerdict::Admit);
+        }
+    }
+
+    SECTION("RequestGuard — a caller of the local channel that cannot be read is shut out");
+    {
+        for (bool service : {false, true}) {
+            // Nothing read.
+            CHECK(localCallerVerdict(service, serverSid, adminsSid, LocalCaller{}) ==
+                  LocalVerdict::Unreadable);
+            // Said read, with no account: not read.
+            LocalCaller noAccount = caller(QString(), {adminsEnabled});
+            CHECK(localCallerVerdict(service, serverSid, adminsSid, noAccount) ==
+                  LocalVerdict::Unreadable);
+            // Facts there, but not marked read: not read, even the server's own.
+            LocalCaller unmarked = caller(serverSid, {adminsEnabled});
+            unmarked.readable = false;
+            CHECK(localCallerVerdict(service, serverSid, adminsSid, unmarked) ==
+                  LocalVerdict::Unreadable);
+            // The server's own account not read: nobody is let in.
+            CHECK(localCallerVerdict(service, QString(), adminsSid, caller(serverSid, {})) ==
+                  LocalVerdict::Unreadable);
+            CHECK(localCallerVerdict(service, QString(), adminsSid,
+                                     caller(otherSid, {adminsEnabled})) ==
+                  LocalVerdict::Unreadable);
+        }
+    }
+
+    SECTION("RequestGuard — the local channel asks who before what, on every one of its routes");
+    {
+        const QList<LocalRoute> routes = localChannelRoutes();
+        CHECK(routes.size() >= 19);
+        // The ones that matter most are there, so the walk below covers them.
+        auto listed = [&routes](const char* method, const char* path) {
+            for (const LocalRoute& r : routes)
+                if (QLatin1String(r.method) == QLatin1String(method) &&
+                    QLatin1String(r.path) == QLatin1String(path))
+                    return true;
+            return false;
+        };
+        CHECK(listed("GET", "/api/server/remote-link"));
+        CHECK(listed("POST", "/api/admin/pin/generate"));
+        CHECK(listed("POST", "/api/admin/password"));
+        CHECK(listed("POST", "/api/system/quit"));
+
+        for (const LocalRoute& r : routes) {
+            const QString method = QString::fromLatin1(r.method);
+            const QString path = QString::fromLatin1(r.path);
+            CHECK(localChannelRoute(method, path));
+            CHECK(localChannelGate(method, path, LocalVerdict::Admit) == LocalGate::Pass);
+            for (LocalVerdict refused :
+                 {LocalVerdict::StandardAccount, LocalVerdict::Sandboxed, LocalVerdict::Unreadable})
+                CHECK(localChannelGate(method, path, refused) == LocalGate::Forbidden);
+        }
+        // Not a route of the channel: 404 for who is let in, and the same 403
+        // as for every route to anyone else, who learns nothing of the list.
+        CHECK(localChannelGate("GET", "/api/admin/token", LocalVerdict::Admit) ==
+              LocalGate::NotFound);
+        CHECK(localChannelGate("GET", "/api/admin/token", LocalVerdict::StandardAccount) ==
+              LocalGate::Forbidden);
+        CHECK(localChannelGate("POST", "/api/health", LocalVerdict::Sandboxed) ==
+              LocalGate::Forbidden);
+        CHECK(localChannelGate("GET", "", LocalVerdict::Unreadable) == LocalGate::Forbidden);
+    }
+
     SECTION("RequestGuard — a session on another browser's key");
 
     {
@@ -1170,5 +1347,297 @@ void run_request_guard_tests()
         // No key set: nothing matches, not even nothing.
         CHECK(!secretMatches(QByteArray(), QByteArray()));
         CHECK(!secretMatches(key, QByteArray()));
+    }
+
+    SECTION("RequestGuard — a pipe's server is this install's only when everything read says so "
+            "(serverVerdict)");
+    {
+        const QString me = QStringLiteral("S-1-5-21-1111-2222-3333-1001");
+        const QString other = QStringLiteral("S-1-5-21-1111-2222-3333-1002");
+        const QString admins = QStringLiteral("S-1-5-32-544");
+        const QString system = QLatin1String(kSystemSid);
+        const QString exe = QStringLiteral("C:\\Program Files\\MoonlightWeb\\MoonlightWeb.exe");
+        // A service, as a standard account reads it: the system's pipe, no
+        // token to open, session 0, a locked folder, this same executable.
+        auto service = [&]() {
+            ServerFacts f;
+            f.pipeOwnerSid = system;
+            f.sessionRead = true;
+            f.sessionId = 0;
+            f.image = exe;
+            f.ownImage = exe;
+            f.installDirLocked = true;
+            return f;
+        };
+        // This account's own server, in its session.
+        auto mine = [&]() {
+            ServerFacts f;
+            f.pipeOwnerSid = me;
+            f.tokenUserSid = me;
+            f.sessionRead = true;
+            f.sessionId = 1;
+            f.image = exe;
+            f.ownImage = exe;
+            return f;
+        };
+        struct Row
+        {
+            const char* what;
+            ServerFacts facts;
+            ServerVerdict expected;
+        };
+        std::vector<Row> rows;
+        rows.push_back({"a service, token unread", service(), ServerVerdict::Ours});
+        {
+            ServerFacts f = service();
+            f.tokenUserSid = system;
+            rows.push_back({"a service, token read", f, ServerVerdict::Ours});
+        }
+        rows.push_back({"this account's server", mine(), ServerVerdict::Ours});
+        {
+            ServerFacts f = mine();
+            f.pipeOwnerSid = admins;
+            rows.push_back({"this account's server, elevated", f, ServerVerdict::Ours});
+        }
+        {
+            ServerFacts f = service();
+            f.pipeOwnerSid = other;
+            rows.push_back({"an impostor's pipe, another account", f, ServerVerdict::OtherOwner});
+        }
+        {
+            ServerFacts f = service();
+            f.pipeOwnerSid.clear();
+            rows.push_back({"the pipe's owner unread", f, ServerVerdict::Unreadable});
+        }
+        // A standard account may not open a service's process: the pipe alone.
+        {
+            ServerFacts f = service();
+            f.image.clear();
+            rows.push_back({"a service whose image is unread", f, ServerVerdict::Ours});
+        }
+        {
+            ServerFacts f = service();
+            f.image.clear();
+            f.sessionId = 2;
+            rows.push_back(
+                {"image unread, a system pipe in session 2", f, ServerVerdict::NotSessionZero});
+        }
+        {
+            ServerFacts f = service();
+            f.image.clear();
+            f.sessionRead = false;
+            rows.push_back(
+                {"image unread, the pipe's session unread", f, ServerVerdict::NotSessionZero});
+        }
+        {
+            ServerFacts f = service();
+            f.image.clear();
+            f.installDirLocked = false;
+            rows.push_back(
+                {"image unread, this install's folder not locked", f, ServerVerdict::NotLocked});
+        }
+        {
+            ServerFacts f = service();
+            f.image.clear();
+            f.pipeOwnerSid = other;
+            rows.push_back({"image unread, another account's pipe", f, ServerVerdict::OtherOwner});
+        }
+        {
+            ServerFacts f = service();
+            f.image.clear();
+            f.pipeOwnerSid = admins;
+            rows.push_back({"image unread, an administrators' pipe, token unread", f,
+                            ServerVerdict::Unreadable});
+        }
+        {
+            ServerFacts f = mine();
+            f.image.clear();
+            rows.push_back({"this account's server, image unread", f, ServerVerdict::Unreadable});
+        }
+        {
+            ServerFacts f = service();
+            f.image = QStringLiteral("C:\\Program Files\\Other\\MoonlightWeb.exe");
+            rows.push_back(
+                {"a system program installed elsewhere", f, ServerVerdict::OtherProgram});
+        }
+        {
+            ServerFacts f = mine();
+            f.image = QStringLiteral("C:\\Users\\x\\Downloads\\MoonlightWeb.exe");
+            rows.push_back({"this account's server, another exe", f, ServerVerdict::OtherProgram});
+        }
+        {
+            ServerFacts f = service();
+            f.image = exe.toUpper();
+            rows.push_back({"the same path in other case", f, ServerVerdict::Ours});
+        }
+        {
+            ServerFacts f = service();
+            f.installDirLocked = false;
+            rows.push_back(
+                {"a system server in a folder others may write", f, ServerVerdict::NotLocked});
+        }
+        {
+            ServerFacts f = service();
+            f.sessionId = 2;
+            rows.push_back(
+                {"a system pipe, token unread, session 2", f, ServerVerdict::NotSessionZero});
+        }
+        {
+            ServerFacts f = service();
+            f.sessionRead = false;
+            rows.push_back({"a system pipe, session unread", f, ServerVerdict::NotSessionZero});
+        }
+        {
+            ServerFacts f = service();
+            f.pipeOwnerSid = admins;
+            rows.push_back(
+                {"an administrators' pipe, token unread (Q3)", f, ServerVerdict::OtherAccount});
+        }
+        {
+            ServerFacts f = service();
+            f.pipeOwnerSid = admins;
+            f.tokenUserSid = system;
+            rows.push_back(
+                {"the system's token, an administrators' pipe", f, ServerVerdict::OtherOwner});
+        }
+        {
+            ServerFacts f = mine();
+            f.tokenUserSid = other;
+            rows.push_back(
+                {"a pipe of mine, a server of another account", f, ServerVerdict::OtherAccount});
+        }
+        {
+            ServerFacts f = mine();
+            f.pipeOwnerSid = system;
+            rows.push_back({"my token, the system's pipe", f, ServerVerdict::OtherOwner});
+        }
+        {
+            ServerFacts f = mine();
+            f.ownImage.clear();
+            rows.push_back({"this program's own image unread", f, ServerVerdict::Unreadable});
+        }
+        for (const Row& row : rows) {
+            const ServerVerdict got = serverVerdict(row.facts, me, admins);
+            CHECK(got == row.expected);
+            if (got != row.expected)
+                std::fprintf(stderr, "    serverVerdict: %s gave %d\n", row.what,
+                             static_cast<int>(got));
+        }
+        // Nothing of this account read: only a service can be found.
+        CHECK(serverVerdict(mine(), QString(), admins) == ServerVerdict::OtherOwner);
+        CHECK(serverVerdict(service(), QString(), admins) == ServerVerdict::Ours);
+        // The reason never names a path, an account or a number.
+        for (ServerVerdict v : {ServerVerdict::Unreadable, ServerVerdict::OtherOwner,
+                                ServerVerdict::OtherProgram, ServerVerdict::OtherAccount,
+                                ServerVerdict::NotSessionZero, ServerVerdict::NotLocked}) {
+            const QString text = serverVerdictText(v);
+            CHECK(!text.isEmpty());
+            CHECK(!text.contains(QLatin1Char('\\')) && !text.contains(QStringLiteral("S-1-")));
+        }
+        CHECK(serverVerdictText(ServerVerdict::OtherOwner) ==
+              QStringLiteral("the channel belongs to another account"));
+        CHECK(serverVerdictText(ServerVerdict::Ours).isEmpty());
+    }
+
+    SECTION("RequestGuard — a Unix socket's server is this install's only when everything read "
+            "says so (unixServerVerdict)");
+    {
+        const QString exe = QStringLiteral("/opt/moonlightweb/bin/moonlightweb");
+        // The machine's socket of a service that runs as root.
+        auto machine = [&]() {
+            UnixServerFacts f;
+            f.machine = true;
+            f.folderLocked = true;
+            f.folderOwner = 0;
+            f.socketOwner = 0;
+            f.peerUid = 0;
+            f.ownUid = 1000;
+            return f;
+        };
+        // This account's socket, in its data folder.
+        auto mine = [&]() {
+            UnixServerFacts f;
+            f.folderLocked = true;
+            f.folderOwner = 1000;
+            f.socketOwner = 1000;
+            f.peerUid = 1000;
+            f.ownUid = 1000;
+            f.peerExe = exe;
+            f.ownExe = exe;
+            return f;
+        };
+        struct Row
+        {
+            const char* what;
+            UnixServerFacts facts;
+            ServerVerdict expected;
+        };
+        std::vector<Row> rows;
+        rows.push_back({"a root service's machine socket", machine(), ServerVerdict::Ours});
+        {
+            UnixServerFacts f = machine();
+            f.folderOwner = f.socketOwner = f.peerUid = 998;
+            rows.push_back({"a service of its own account (User=)", f, ServerVerdict::Ours});
+        }
+        rows.push_back({"this account's server", mine(), ServerVerdict::Ours});
+        {
+            UnixServerFacts f = machine();
+            f.folderLocked = false;
+            rows.push_back(
+                {"a machine folder someone else may write", f, ServerVerdict::NotLocked});
+        }
+        {
+            UnixServerFacts f = machine();
+            f.socketOwner = 1001;
+            rows.push_back({"a machine socket of another account", f, ServerVerdict::OtherOwner});
+        }
+        {
+            UnixServerFacts f = machine();
+            f.peerUid = 1001;
+            rows.push_back(
+                {"a machine socket served by another account", f, ServerVerdict::OtherAccount});
+        }
+        {
+            UnixServerFacts f = machine();
+            f.peerUid = -1;
+            rows.push_back({"a machine socket, the peer unread", f, ServerVerdict::Unreadable});
+        }
+        {
+            UnixServerFacts f = machine();
+            f.socketOwner = -1;
+            rows.push_back({"not a socket, or a link", f, ServerVerdict::Unreadable});
+        }
+        {
+            UnixServerFacts f = mine();
+            f.socketOwner = 1001;
+            rows.push_back({"my folder, another account's socket", f, ServerVerdict::OtherOwner});
+        }
+        {
+            UnixServerFacts f = mine();
+            f.folderLocked = false;
+            rows.push_back({"my socket, a folder open to others", f, ServerVerdict::NotLocked});
+        }
+        {
+            UnixServerFacts f = mine();
+            f.peerUid = 0;
+            rows.push_back({"my socket, served by root", f, ServerVerdict::OtherAccount});
+        }
+        {
+            UnixServerFacts f = mine();
+            f.peerExe.clear();
+            rows.push_back({"my server, its executable unread", f, ServerVerdict::Unreadable});
+        }
+        {
+            UnixServerFacts f = mine();
+            f.peerExe = QStringLiteral("/tmp/moonlightweb");
+            rows.push_back({"my socket, another program", f, ServerVerdict::OtherProgram});
+        }
+        for (const Row& row : rows) {
+            const ServerVerdict got = unixServerVerdict(row.facts);
+            CHECK(got == row.expected);
+            if (got != row.expected)
+                std::fprintf(stderr, "    unixServerVerdict: %s gave %d\n", row.what,
+                             static_cast<int>(got));
+        }
     }
 }
