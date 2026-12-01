@@ -44,6 +44,7 @@ export class StreamRemoteMenu {
      *           statsOn: () => boolean,
      *           onResume: () => void,
      *           onStats: () => void,
+     *           onQuality?: (() => void)|null,
      *           pointerOn?: () => boolean,
      *           onPointer?: () => void,
      *           onStop: () => void,
@@ -88,6 +89,7 @@ export class StreamRemoteMenu {
                             : ''
                     }
                     <button type="button" class="btn btn-secondary" data-act="stats" aria-pressed="${this._opts.statsOn() ? 'true' : 'false'}">${escapeHtml(t('stream.remoteStats'))}</button>
+                    ${this._opts.onQuality ? `<button type="button" class="btn btn-secondary" data-act="quality">${escapeHtml(t('stream.quality'))}</button>` : ''}
                     <button type="button" class="btn btn-danger" data-act="stop">${escapeHtml(t('stream.remoteStop'))}</button>
                 </div>
             </div>
@@ -108,6 +110,7 @@ export class StreamRemoteMenu {
             if (!btn) return;
             const act = btn.getAttribute('data-act');
             if (act === 'resume') this._opts.onResume();
+            else if (act === 'quality') this._opts.onQuality?.();
             else if (act === 'stop') this._opts.onStop();
             else if (act === 'stats') {
                 this._opts.onStats();

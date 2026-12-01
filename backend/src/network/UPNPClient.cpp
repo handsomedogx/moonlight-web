@@ -35,6 +35,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QHostInfo>
+#include <QNetworkProxy>
 #include <QRegularExpression>
 #include <QSet>
 #include <QTcpSocket>
@@ -94,6 +95,7 @@ UPNPDev* dropUnreachableDevices(UPNPDev* devlist, int budgetMs)
     for (UPNPDev* dev = devlist; dev; dev = dev->pNext) {
         const QUrl url(QString::fromLatin1(dev->descURL));
         auto socket = std::make_unique<QTcpSocket>();
+        socket->setProxy(QNetworkProxy::NoProxy);
         if (url.isValid() && !url.host().isEmpty())
             socket->connectToHost(url.host(), static_cast<quint16>(url.port(80)));
         probes.push_back({dev, std::move(socket)});
@@ -116,7 +118,7 @@ UPNPDev* dropUnreachableDevices(UPNPDev* devlist, int budgetMs)
             keptTail = &p.dev->pNext;
         } else {
             qInfo() << "[UPNP] Skipping" << p.dev->descURL << "— no TCP answer within" << budgetMs
-                    << "ms";
+                    << "ms:" << p.socket->errorString();
             p.dev->pNext = dropped;
             dropped = p.dev;
         }
@@ -145,7 +147,26 @@ bool UPNPClient::discover(int timeoutMs)
     struct UPNPDev* devlist = nullptr;
     int discoverError = 0;
 
-    devlist = upnpDiscover(timeoutMs, nullptr, nullptr, 0, 0, 2, &discoverError);
+    // A VPN or Hyper-V adapter can own the default multicast route. Discover
+    // gateways explicitly on each usable IPv4 interface, so a reachable LAN
+    // router is not hidden by that route. The targeted IGD search costs one
+    // timeout per interface rather than upnpDiscover's four device searches.
+    for (const QString& ip : getLocalIPs()) {
+        const QByteArray interfaceAddress = ip.toLatin1();
+        qInfo() << "[UPNP] Looking for a gateway on" << ip;
+        UPNPDev* found =
+            upnpDiscoverDevice("urn:schemas-upnp-org:device:InternetGatewayDevice:1", timeoutMs,
+                               interfaceAddress.constData(), nullptr, 0, 0, 2, &discoverError);
+        if (!found) continue;
+        UPNPDev* tail = found;
+        while (tail->pNext)
+            tail = tail->pNext;
+        tail->pNext = devlist;
+        devlist = found;
+    }
+    // Keep the library's broader search for older gateways that only answer a
+    // WAN service/root-device search, or when interfaces cannot be enumerated.
+    if (!devlist) devlist = upnpDiscover(timeoutMs, nullptr, nullptr, 0, 0, 2, &discoverError);
     if (!devlist) {
         qWarning() << "[UPNP] No UPnP devices found, error=" << discoverError;
         emit error(

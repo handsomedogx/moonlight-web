@@ -24,11 +24,16 @@
  *
  * Layout:
  *   - Video section: resolution, FPS, HDR, bitrate
- *   - Advanced section: video enhancement, codec, mute host, tearing,
- *     performance stats, gaming mode
+ *   - Advanced section: video enhancement, codec, mute host, tearing, gaming mode
  */
 import { BackendClient } from '../api/BackendClient.js';
 import { Toast } from './Toast.js';
+import {
+    DEFAULT_STATS_VISIBLE,
+    performanceStatsEnabled,
+    rememberStatsVisibility,
+    storedStatsVisibility,
+} from './StreamStatsToggle.js';
 import { t, getLanguage, setLanguage, AVAILABLE_LANGUAGES } from '../i18n/i18n.js';
 import { escapeHtml } from '../util/escapeHtml.js';
 import { shortcutsGridHtml, shortcutsTitle } from '../util/shortcutsHelp.js';
@@ -208,7 +213,7 @@ export class SettingsView {
 
         this._videoCodec = CODEC_AUTO;
         this._gamingMode = true;
-        this._showPerformanceStats = false;
+        this._showPerformanceStats = DEFAULT_STATS_VISIBLE;
         this._streamBitrateMbps = 20;
         this._streamHeight = 1080;
         this._streamAspect = 'auto';
@@ -708,7 +713,7 @@ export class SettingsView {
         this._videoCodec = codecAfterAutoMigration(data.video_codec) || CODEC_AUTO;
         this._mediaTrackOnlyH264 = data.media_track_only_h264 === true;
         this._gamingMode = data.gaming_mode !== false;
-        this._showPerformanceStats = data.show_performance_stats === true;
+        this._showPerformanceStats = performanceStatsEnabled(data);
         const kbps = data.stream_bitrate || 20000;
         this._streamBitrateMbps = Math.round(kbps / 1000);
         // Auto unless the slider was moved off the estimate (see bindEvents):
@@ -1098,7 +1103,7 @@ export class SettingsView {
         const settings = {
             video_codec: this._videoCodec,
             gaming_mode: this._gamingMode,
-            show_performance_stats: this._showPerformanceStats,
+            show_performance_stats: storedStatsVisibility(this._showPerformanceStats),
             stream_bitrate: this._streamBitrateMbps * 1000,
             stream_bitrate_auto: this._bitrateAuto,
             stream_height: this._streamHeight,
@@ -1680,9 +1685,6 @@ export class SettingsView {
             const codec = this._mediaTrackOnlyH264 ? 'h264' : this._videoCodec;
             const gamingMode =
                 this.container.querySelector('#settings-gaming-mode')?.checked ?? this._gamingMode;
-            const showPerf =
-                this.container.querySelector('#settings-show-perf-stats')?.checked ??
-                this._showPerformanceStats;
             const bitrateMbps =
                 parseInt(this.container.querySelector('#settings-stream-bitrate')?.value, 10) ||
                 this._streamBitrateMbps;
@@ -1738,7 +1740,6 @@ export class SettingsView {
             // Update internal state
             this._videoCodec = codec;
             this._gamingMode = gamingMode;
-            this._showPerformanceStats = showPerf;
             this._streamBitrateMbps = bitrateMbps;
             this._streamHeight = isNaN(height) ? this._streamHeight : height;
             this._streamResolution = choice.mode;
@@ -1771,7 +1772,8 @@ export class SettingsView {
         this._videoCodec = CODEC_AUTO;
         // Default preset leaves mouse gaming mode OFF (opt-in per user request).
         this._gamingMode = false;
-        this._showPerformanceStats = false;
+        this._showPerformanceStats = DEFAULT_STATS_VISIBLE;
+        rememberStatsVisibility(DEFAULT_STATS_VISIBLE);
         this._streamHeight = 1080;
         this._streamResolution = 'auto';
         this._customWidth = 1920;
@@ -2542,17 +2544,6 @@ export class SettingsView {
                     </div>`
                             : ''
                     }
-
-                    <div class="settings-field">
-                        <label class="settings-checkbox-label">
-                            <input type="checkbox" id="settings-show-perf-stats"
-                                ${this._showPerformanceStats ? 'checked' : ''} />
-                            <span class="settings-checkbox-text">
-                                <strong>${t('settings.showPerfStats')}</strong>
-                            </span>
-                        </label>
-                        <span class="setting-desc">${t('settings.showPerfStatsDesc')}</span>
-                    </div>
                 </div>
 
                 <!-- ── MoonlightWeb Host ───────────────────────────────────── -->
@@ -3079,9 +3070,6 @@ export class SettingsView {
                 this._refreshShortcutsSection();
             });
 
-        const perfCheck = this.container.querySelector('#settings-show-perf-stats');
-        if (perfCheck) perfCheck.addEventListener('change', () => this._autoSave());
-
         const tearingCheck = this.container.querySelector('#settings-tearing');
         if (tearingCheck) tearingCheck.addEventListener('change', () => this._autoSave());
 
@@ -3138,9 +3126,11 @@ export class SettingsView {
         try {
             await BackendClient.logout();
         } catch (err) {
-            // The cookie may be gone anyway (expired, already revoked). Reload
-            // regardless: if it is not, the login page is what comes back.
+            // Keep a visible retry until the server confirms revocation.
             console.warn('[Settings] Logout request failed:', err);
+            Toast.error(err.message || t('login.connectionError'));
+            btn.disabled = false;
+            return;
         }
         // No icon of a link straight to an app outlives the session: neither
         // this tab's mark nor the manifest the worker's cache holds (issue #63).

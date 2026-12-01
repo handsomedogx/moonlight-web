@@ -88,8 +88,8 @@ void InternetAccessManager::setRouterPorts(RouterPortAllocator* routerPorts)
             [this]() { emit statusChanged(statusJson()); });
     // Eager discovery (deferred, off the main thread) so that upnp_available
     // is correctly reported even if Internet Access has never been enabled.
-    // A LAN-only instance never maps a port, so it has no router to find
-    // (discover() says no there). Nor does one whose owner turned UPnP off:
+    // A LAN-only instance needs the explicit MW_LAN_UPNP exception to discover.
+    // Nor does one whose owner turned UPnP off:
     // that switch means the router is not spoken to at all.
     QTimer::singleShot(2000, this, [this]() {
         if (m_RouterPorts && m_Settings->upnpEnabled()) m_RouterPorts->discover();

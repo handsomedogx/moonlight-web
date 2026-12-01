@@ -44,6 +44,7 @@ struct HttpRequest;
 enum class SessionOrigin
 {
     Unknown,     ///< absent or unreadable in the file: a session from before this was kept
+    Password,    ///< fixed access password; temporary streaming session only
     Certificate, ///< /api/auth/validate with a client certificate
     Pin,         ///< /api/auth/validate with this machine's PIN
     PinProof,    ///< MW-PIN-v1, the PIN proven without sending it (/api/auth/pin/finish)
@@ -57,6 +58,7 @@ enum class SessionOrigin
 inline QString sessionOriginName(SessionOrigin origin)
 {
     switch (origin) {
+    case SessionOrigin::Password: return QStringLiteral("password");
     case SessionOrigin::Certificate: return QStringLiteral("certificate");
     case SessionOrigin::Pin: return QStringLiteral("pin");
     case SessionOrigin::PinProof: return QStringLiteral("pinproof");
@@ -73,7 +75,7 @@ inline QString sessionOriginName(SessionOrigin origin)
 /// included.
 inline SessionOrigin sessionOriginFromName(const QString& name)
 {
-    for (SessionOrigin o : {SessionOrigin::Certificate, SessionOrigin::Pin, SessionOrigin::PinProof,
+    for (SessionOrigin o : {SessionOrigin::Password, SessionOrigin::Certificate, SessionOrigin::Pin, SessionOrigin::PinProof,
                             SessionOrigin::Qr, SessionOrigin::HomeScreen, SessionOrigin::HostKey,
                             SessionOrigin::Tv}) {
         if (name == sessionOriginName(o)) return o;
@@ -251,6 +253,15 @@ public:
 
     /// True when a remote admin password has been set. While false the LAN
     /// unlock door is shut: nothing can satisfy validateAdminPassword().
+    static constexpr int MIN_ACCESS_PASSWORD_LEN = 12;
+    bool accessPasswordEnabled() const;
+    bool setAccessPassword(const QString& password);
+    void clearAccessPassword();
+    ValidateResult validateAccessPassword(const QString& ip, const QString& password);
+    bool isPasswordSession(const QString& token) const;
+    int accessPasswordRemaining(const QString& ip) const;
+    int accessPasswordLockout(const QString& ip) const;
+
     bool adminPasswordSet() const;
     /// Replace the password. Rejects anything shorter than
     /// MIN_ADMIN_PASSWORD_LEN (including the empty string: use
@@ -813,6 +824,7 @@ private:
     /// Ends the TVs whose short approval is over, their streams with them.
     void endShortTvsDue();
 
+    void revokePasswordSessions();
     QString generatePinInternal();
     QByteArray generateHmac(const QString& data) const;
     void cleanupExpired();

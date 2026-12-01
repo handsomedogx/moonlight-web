@@ -29,6 +29,14 @@ import { StallTest, parseStallTest } from '../stream/StallTest.js';
 import { BackendClient } from '../api/BackendClient.js';
 import { Toast } from './Toast.js';
 import { StatsGraph } from './StatsGraph.js';
+import { StreamStatsPanel } from './StreamStatsPanel.js';
+import {
+    DEFAULT_STATS_VISIBLE,
+    createStreamStatsToggle,
+    networkRttLabel,
+    rememberStatsVisibility,
+    storedStatsVisibility,
+} from './StreamStatsToggle.js';
 import { AudioPipeline } from '../audio/AudioPipeline.js';
 import * as streamVolume from '../audio/streamVolume.js';
 import { MicUplink, loadMicDevice, micSupported } from '../audio/MicUplink.js';
@@ -178,6 +186,7 @@ import { StreamViewTouch } from './StreamViewTouch.js';
 import { StreamViewTouchPad } from './StreamViewTouchPad.js';
 import { StreamViewPen } from './StreamViewPen.js';
 import { StreamViewFullscreen } from './StreamViewFullscreen.js';
+import { StreamViewQuality } from './StreamViewQuality.js';
 import { flushClientLog, refreshClientLog, serverDiag } from '../util/ClientLog.js';
 import { scheduleErrorTrail } from '../util/ErrorTrail.js';
 import { UltraPlayer, presentMode, ultraPlayerSupported } from '../stream/ultra/UltraPlayer.js';
@@ -576,7 +585,7 @@ export class StreamView {
         transport = 'webrtc',
         transportMode = undefined,
         isRemote = false,
-        showPerformanceStats = false,
+        showPerformanceStats = DEFAULT_STATS_VISIBLE,
         touchSensitivity = 2.0,
         tearing = false,
         videoWorker = 'auto',
@@ -637,6 +646,11 @@ export class StreamView {
         /** Called when the owner ended the shared session (backend notice). */
         this.onSessionEnded = opts.onSessionEnded || null;
         this._shareMenu = null;
+        this._qualityPanel = null;
+        this._qualityBtn = null;
+        this._qualityFsBtn = null;
+        this.getStreamQuality = null;
+        this.onQualityChange = null;
         /** @type {GuestPresence|null} a guest's header count (issue #47) */
         this._presence = null;
         this._shareExitOverlay = null;
@@ -1518,12 +1532,13 @@ export class StreamView {
 
         // Overlay stats
         this._overlayEl = null;
-        // Inner wrapper holding the stats markup: rebuilt on every tick, unlike
-        // the card itself and its × button.
+        // The panel retains its rows and controls across samples.
         this._statsBodyEl = null;
+        this._statsPanel = null;
+        this._mediaDecodedFrames = NaN;
+        this._mediaDroppedFrames = NaN;
         this._overlayInterval = null;
-        // Latency breakdown: hidden until the card is hovered (mouse) or
-        // tapped (touch).
+        // Full diagnostic details are opt-in through the panel's button.
         this._latencyDetail = false;
         // Mouse-gaming-mode exit reminder (discreet, draggable, top-center).
         this._gamingOverlay = null;
@@ -1993,12 +2008,20 @@ export class StreamView {
         // host as VK_ESCAPE) instead of exiting fullscreen. Fullscreen is then
         // left only via the keyboard combo. Synced on every fullscreenchange.
         this._keyboardLocked = false;
+        this._keyboardLockState = 'idle';
+        this._keyboardLockRegistered = false;
+        this._keyboardLockRequest = null;
+        this._keyboardLockNative = false;
+        this._keyboardLockNoticeShown = false;
+        this._keyboardStatusEl = null;
+        this._fullscreenControlsEl = null;
         // The header's middle (Fullscreen button, volume) is laid out again on
         // the way out, on every platform: a stream that started fullscreen
         // ("Start streams in fullscreen") hid both, and on a desktop nothing
         // else brought them back (issue #35).
         this._onFsChangeLock = () => {
             this._syncKeyboardLock();
+            this._syncFullscreenControls();
             this._updateMobileFsButtonVisibility();
         };
         // Transient on-screen hint element (reused for the fullscreen-exit tip).
@@ -2470,6 +2493,7 @@ export class StreamView {
         this.streamEl = el;
 
         this.canvasArea = /** @type {HTMLElement} */ (el.querySelector('.stream-canvas-area'));
+        this._mountFullscreenExitButton();
         this.canvas = /** @type {HTMLCanvasElement} */ (el.querySelector('#stream-canvas'));
         // Default GPU-accelerated 2D context — matches Mac Chrome behavior.
         // Mac Chrome handles NV12→RGBA correctly via Metal; Windows Chrome
@@ -2618,20 +2642,14 @@ export class StreamView {
         this._overlayEl = document.createElement('div');
         this._overlayEl.id = 'stream-stats-overlay';
         this._overlayEl.className = 'stream-stats-overlay';
-        // The stats markup is rebuilt twice a second, so it gets its own child
-        // wrapper and the × button is appended once, next to it. A × living
-        // inside the rebuilt markup was a moving target on touch: handleTouchEnd
-        // clicks the element captured at touchstart, and a tick landing between
-        // touchstart and touchend had already detached that node — the click
-        // went nowhere (card stays open, × just blinks as it is re-rendered).
         this._statsBodyEl = document.createElement('div');
         this._statsBodyEl.className = 'stats-content';
         this._overlayEl.appendChild(this._statsBodyEl);
         this._overlayEl.appendChild(this._makeOverlayCloseBtn());
-        // The last minute of every value above, drawn under them when the
-        // breakdown is open. A SIBLING of the stats markup, not a child: that
-        // markup is replaced wholesale twice a second, and a canvas inside it
-        // would be destroyed — with its bitmap — on every tick.
+        this._statsPanel = new StreamStatsPanel(this._statsBodyEl, (on) =>
+            this._setLatencyDetail(on),
+        );
+        // The graph and controls survive every sample.
         this._statsGraph = new StatsGraph();
         this._statsGraphEl = document.createElement('canvas');
         this._statsGraphEl.className = 'stats-graph';
@@ -2645,6 +2663,16 @@ export class StreamView {
         this._overlayEl.style.display = 'none';
         this._rootEl.appendChild(this._overlayEl);
 
+        this._statsToggleBtn = createStreamStatsToggle(
+            !!(this._showPerfStats && !this._statsClosed),
+            () => this._toggleStatsFromMenu(),
+        );
+        const statsHeader = el.querySelector('.stream-header');
+        statsHeader.insertBefore(
+            this._statsToggleBtn,
+            statsHeader.querySelector('#btn-stream-quit'),
+        );
+
         // The stats card can sit over the game; let the user drag it out of the
         // way. Position is intentionally not persisted so it resets to the
         // default (under the header, see _positionStatsOverlay) on every new
@@ -2657,7 +2685,6 @@ export class StreamView {
             e.preventDefault();
             this._closeOverlayEl(this._overlayEl);
         });
-        this._bindLatencyDetailReveal(this._overlayEl);
 
         // ── Mouse-gaming-mode exit reminder (top-center, draggable) ────────
         // Discreet card that only appears once gaming mode has captured the
@@ -2866,6 +2893,7 @@ export class StreamView {
                 const t = e.target;
                 if (t === this._kbdCapture) return;
                 if (t && t.closest && t.closest('.stream-header')) return;
+                if (t && t.closest && t.closest('.stream-quality-overlay')) return;
                 // Same exemption for the input-gate strip: its button is the
                 // only way out of a session where nothing else responds, and
                 // preventDefault here would swallow the tap that opens it.
@@ -4571,6 +4599,10 @@ export class StreamView {
     activate() {
         if (!this._standby) return;
         this._standby = false;
+        // The live view may have changed this choice while we connected.
+        this._showPerfStats = storedStatsVisibility(this._showPerfStats && !this._statsClosed);
+        this._statsClosed = !this._showPerfStats;
+        this._statsToggleBtn?.setAttribute('aria-pressed', String(this._showPerfStats));
         // The console handle follows the visible view.
         if (this._latencyProbe) window.mwLatency = this._latencyProbe;
         window.mwContentAge = this._contentAge;
@@ -4611,8 +4643,7 @@ export class StreamView {
         // Startup overlay was never shown on a standby view — drop it outright.
         this._hideStartupOverlay();
         if (this._firstFrameRendered) {
-            if (this._overlayEl && this._showPerfStats && !this._statsClosed)
-                this._overlayEl.style.display = '';
+            if (this._overlayEl) this._overlayEl.style.display = this._showPerfStats ? '' : 'none';
             this._positionStatsOverlay();
         }
         // Desktop gaming mode: best-effort pointer-lock re-acquisition. The
@@ -4650,9 +4681,12 @@ export class StreamView {
         // coexists with the live one and they share element ids.
         const consoleBtn = this._rootEl.querySelector('#btn-stream-console');
         if (consoleBtn) consoleBtn.classList.remove('stream-ctl-prestart');
+        this._statsToggleBtn?.classList.remove('stream-ctl-prestart');
         if (this._kbdBtn) this._kbdBtn.classList.remove('stream-ctl-prestart');
         this._mountGamepadButton();
         this._mountTouchPad();
+        this._syncFullscreenControls();
+        StreamViewQuality.prototype._mountQualityControls.call(this);
         this._mountMicButton();
         this._mountShareMenu();
         this._mountGuestPresence();
@@ -6312,6 +6346,10 @@ export class StreamView {
                 // which includes decode. Not exposed by all browsers (guarded).
                 const decTime = inbound.totalDecodeTime;
                 const decFrames = inbound.framesDecoded || 0;
+                this._mediaDecodedFrames =
+                    typeof inbound.framesDecoded === 'number' ? inbound.framesDecoded : NaN;
+                this._mediaDroppedFrames =
+                    typeof inbound.framesDropped === 'number' ? inbound.framesDropped : NaN;
                 if (
                     typeof decTime === 'number' &&
                     this._lastDecodeTime >= 0 &&
@@ -6666,46 +6704,10 @@ export class StreamView {
     }
 
     // ── Latency breakdown reveal ─────────────────────────────────────────
-    /**
-     * Toggle the per-leg latency breakdown when the stats card is clicked or
-     * tapped. Deliberately not hover-driven, even on desktop: the breakdown is
-     * something you consult, and a panel that unfolds every time the cursor
-     * crosses the card — then collapses as you move away to read it — makes the
-     * card jump around under the mouse.
-     *
-     * The listeners live on the card itself, never on the rows: the card's
-     * innerHTML is rebuilt on every stats tick, so anything bound inside it —
-     * including a native title tooltip, which never survives long enough to be
-     * shown — dies twice a second.
-     */
-    _bindLatencyDetailReveal(el) {
-        // Toggle on release, not on a 'click' listener: the drag handler
-        // preventDefault()s the pointer sequence, so a synthetic click is not
-        // guaranteed; and a real drag must not be mistaken for a tap.
-        let downX = 0;
-        let downY = 0;
-        let downT = 0;
-        el.addEventListener('pointerdown', (e) => {
-            downX = e.clientX;
-            downY = e.clientY;
-            downT = performance.now();
-        });
-        el.addEventListener('pointerup', (e) => {
-            // Left button only — a right-click on the card must not toggle.
-            if (e.pointerType === 'mouse' && e.button !== 0) return;
-            if (e.target.closest && e.target.closest('.overlay-close-btn')) return;
-            // Reading the curves is not a request to hide them: a tap on the
-            // graph must not collapse the panel it lives in.
-            if (e.target.closest && e.target.closest('.stats-graph')) return;
-            if (performance.now() - downT > 600) return;
-            if (Math.abs(e.clientX - downX) > 8 || Math.abs(e.clientY - downY) > 8) return;
-            this._setLatencyDetail(!this._latencyDetail);
-        });
-    }
-
     _setLatencyDetail(on) {
         if (this._latencyDetail === on) return;
         this._latencyDetail = on;
+        this._statsPanel?.setExpanded(on);
         // Repaint now instead of waiting for the next 500ms tick, so the panel
         // tracks the pointer without a visible lag.
         this._updateOverlay();
@@ -6763,7 +6765,7 @@ export class StreamView {
             // as the arrow was held (Mi TV, 04/10/2026).
             if (this._tvCursor && e.pointerType === 'touch') return;
             // The close (×) button handles its own pointer events — never drag.
-            if (e.target.closest && e.target.closest('.overlay-close-btn')) return;
+            if (e.target.closest && e.target.closest('button, .stats-body, .stats-graph')) return;
             const rect = el.getBoundingClientRect();
             startX = e.clientX;
             startY = e.clientY;
@@ -6807,6 +6809,8 @@ export class StreamView {
         if (el === this._overlayEl) {
             this._statsClosed = true;
             if (this._overlayEl) this._overlayEl.style.display = 'none';
+            this._statsToggleBtn?.setAttribute('aria-pressed', 'false');
+            rememberStatsVisibility(false);
         }
     }
 
@@ -7156,42 +7160,49 @@ export class StreamView {
 
         const codec = this.videoCodec === 'auto' ? 'h264' : this.videoCodec;
 
-        // Build styled overlay HTML — each stat on its own line with a descriptive label
-        let html = '<div class="stats-body">';
-
-        // Resolution
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statResolution') +
-            '</span>' +
-            '<span class="stats-value">' +
-            this._resolutionStat() +
-            '</span>' +
-            '</div>';
-        html += this._autoCeilingRow();
-
-        // Framerate
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statFramerate') +
-            '</span>' +
-            '<span class="stats-value">' +
-            fps +
-            ' fps</span>' +
-            '</div>';
-
-        // Bitrate
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statBitrate') +
-            '</span>' +
-            '<span class="stats-value">' +
-            bitrateMbps.toFixed(1) +
-            ' Mbps</span>' +
-            '</div>';
+        const statRows = [];
+        const add = (id, label, value, compact = false, title = '') =>
+            statRows.push({ id, label, value, compact, title });
+        add('fps', t('stream.statFramerate'), fps + ' fps', true);
+        add('bitrate', t('stream.statBitrate'), bitrateMbps.toFixed(1) + ' Mbps', true);
+        add(
+            'rtt',
+            t('stream.statNetworkRtt'),
+            networkRttLabel(isMedia ? this._mediaNetStats : this._browserRttStats, isMedia ? 2 : 1),
+            true,
+            t('stream.statNetworkRttHint'),
+        );
+        const diagSnap = isMedia ? null : this._workerDiag || this._diag.snapshot();
+        const span =
+            this._lastFrameId >= 0 && this._firstFrameId >= 0
+                ? this._lastFrameId - this._firstFrameId + 1
+                : 0;
+        // RTP exposes browser drops, but not frame-ID network loss.
+        const mediaFrames = this._mediaDecodedFrames + this._mediaDroppedFrames;
+        const drops = isMedia
+            ? mediaFrames > 0
+                ? (this._mediaDroppedFrames / mediaFrames) * 100
+                : NaN
+            : this.stats.decoded > 0
+              ? ((diagSnap.dropStale || 0) / this.stats.decoded) * 100
+              : 0;
+        add(
+            'drops',
+            t('stream.statDropped'),
+            Number.isFinite(drops) ? drops.toFixed(2) + '%' : '–',
+            true,
+            t(isMedia ? 'stream.statDroppedMediaHint' : 'stream.statDroppedJitterHint'),
+        );
+        add('resolution', t('stream.statResolution'), this._resolutionStat());
+        const ceiling = this.autoCeilingLine?.();
+        if (ceiling)
+            add(
+                'auto',
+                t('stream.statAuto'),
+                t(ceiling.trial ? 'stream.statAutoTrial' : 'stream.statAutoLearned', {
+                    size: ceiling.size,
+                }),
+            );
 
         // Codec (annotated with 4:4:4 when full-chroma was negotiated, and HDR
         // when a 10-bit profile was requested). A '*' marks that the canvas
@@ -7214,15 +7225,7 @@ export class StreamView {
             else codecLabel += this._rendererHdrActive ? ' HDR*' : ' HDR';
         }
         if (this._codecAuto) codecLabel += ' (Auto)';
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statCodec') +
-            '</span>' +
-            '<span class="stats-value">' +
-            codecLabel +
-            '</span>' +
-            '</div>';
+        add('codec', t('stream.statCodec'), codecLabel);
 
         // Enhancer: show the active algo when the WebGPU renderer is up. On
         // webrtc-media (<video>, no canvas) the Enhancer can't be applied — if the
@@ -7292,32 +7295,11 @@ export class StreamView {
             this._activeRendererKind === 'video-element' &&
             this._videoEnhancementRequested
         ) {
-            // Escape angle brackets: this string is injected via innerHTML, a raw
-            // <video> would spawn a real video element (huge empty box in the overlay).
-            enhancerName = 'OFF (HDR via &lt;video&gt;)';
+            // Rendered as text by the panel, including the element name.
+            enhancerName = 'OFF (HDR via <video>)';
         }
-        if (enhancerName !== null) {
-            html +=
-                '<div class="stats-row">' +
-                '<span class="stats-label">' +
-                t('stream.statEnhancer') +
-                '</span>' +
-                '<span class="stats-value">' +
-                enhancerName +
-                '</span>' +
-                '</div>';
-        }
-
-        // Transport
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statTransport') +
-            '</span>' +
-            '<span class="stats-value">' +
-            this._transportMode +
-            '</span>' +
-            '</div>';
+        if (enhancerName !== null) add('enhancer', t('stream.statEnhancer'), enhancerName);
+        add('transport', t('stream.statTransport'), this._transportMode);
 
         // End-to-end latency: sum of independently measured legs, each averaged
         // over its own short sliding window (moonlight-qt composes its overlay
@@ -7336,7 +7318,7 @@ export class StreamView {
         // the rest of the card, and a leg with no sample in its window shows
         // "–" rather than dropping out of the list.
         let avgLatency = '--';
-        let latencyDetail = '';
+        let latencyDetail = [];
         // Kept outside the block below: the graph plots them, and the strings
         // the card shows cannot be plotted.
         let latencyTotalMs = NaN;
@@ -7430,15 +7412,12 @@ export class StreamView {
             let latencyP99 = 0;
             let haveLatency = false;
             const rows = [];
-            const legRow = (label, value) =>
-                '<div class="stats-leg-row">' +
-                '<span class="stats-label">' +
-                label +
-                '</span>' +
-                '<span class="stats-value">' +
-                value +
-                '</span>' +
-                '</div>';
+            const legRow = (label, value) => ({
+                id: 'leg:' + (label || value),
+                label,
+                value,
+                leg: true,
+            });
             // The rows follow the picture's own path, top to bottom: which
             // machine and encoder, then the host's stages in the order a frame
             // goes through them, the network, and the browser's stages down to
@@ -7453,15 +7432,13 @@ export class StreamView {
             {
                 const machine = shellIdentity().name;
                 if (machine) {
-                    rows.push(legRow(escapeHtml(t('stream.statMachine')), escapeHtml(machine)));
+                    rows.push(legRow(t('stream.statMachine'), machine));
                 }
             }
             // Which screen of that machine, right under it: the card the stream
             // was launched from. Absent for a guest, who chose none.
             if (this._screenLabel) {
-                rows.push(
-                    legRow(escapeHtml(t('stream.statScreen')), escapeHtml(this._screenLabel)),
-                );
+                rows.push(legRow(t('stream.statScreen'), this._screenLabel));
             }
             // Which encoder produced these stages. Named here rather than in
             // the compact block above because it explains the numbers under it
@@ -7476,11 +7453,11 @@ export class StreamView {
             // reporting "encoder: not reported" and a user reporting nothing.
             rows.push(
                 legRow(
-                    escapeHtml(t('stream.statEncoder')),
-                    escapeHtml(this._nativeEncoderLabel || t('stream.statEncoderUnknown')),
+                    t('stream.statEncoder'),
+                    this._nativeEncoderLabel || t('stream.statEncoderUnknown'),
                 ),
             );
-            if (!isMedia) rows.push(legRow('', escapeHtml(t('stream.statLegHeader'))));
+            if (!isMedia) rows.push(legRow('', t('stream.statLegHeader')));
             // The host's stages, shown but not added: the total leg right after
             // them holds their sum. These say WHICH stage moved, and they come
             // first because a frame is acquired before it goes anywhere.
@@ -7497,7 +7474,7 @@ export class StreamView {
                     if (!s || !(s.n > 0)) continue;
                     rows.push(
                         legRow(
-                            escapeHtml(t('stream.' + named[stage])),
+                            t('stream.' + named[stage]),
                             (s.avg / 1000).toFixed(2) + ' / ' + (s.p99 / 1000).toFixed(2) + 'ms',
                         ),
                     );
@@ -7518,11 +7495,11 @@ export class StreamView {
                   ? this._framePacer.stats
                   : this._pacerStats;
             const reserveRow = pacer
-                ? legRow(escapeHtml(t('stream.statLegReserve')), pacer.targetMs.toFixed(1) + 'ms')
+                ? legRow(t('stream.statLegReserve'), pacer.targetMs.toFixed(1) + 'ms')
                 : null;
             let reserveShown = false;
             for (const leg of legs) {
-                const label = escapeHtml(t('stream.' + leg.key));
+                const label = t('stream.' + leg.key);
                 let value = '–';
                 if (leg.stats.count > 0) {
                     const ms = leg.stats.avg * (leg.scale || 1);
@@ -7543,12 +7520,7 @@ export class StreamView {
             // scan-out still come after it, and no page can time them (the
             // click bench reads them at ~½ to 1 refresh). A row says so rather
             // than leaving the total to read as glass to glass.
-            rows.push(
-                legRow(
-                    escapeHtml(t('stream.statLegScreen')),
-                    escapeHtml(t('stream.statLegScreenValue')),
-                ),
-            );
+            rows.push(legRow(t('stream.statLegScreen'), t('stream.statLegScreenValue')));
             // The same way measured whole, frame by frame (stream/FrameLog.js):
             // shown, not added — it is what the sum above should read, and the
             // gap between the two is a leg nobody times. Main-thread path only.
@@ -7557,14 +7529,11 @@ export class StreamView {
             if (!isMedia && !this._useWorker) {
                 const m = this._e2eMeasuredStats;
                 rows.push(
-                    legRow(
-                        escapeHtml(t('stream.statLegSum')),
-                        haveLatency ? latency.toFixed(1) + 'ms' : '–',
-                    ),
+                    legRow(t('stream.statLegSum'), haveLatency ? latency.toFixed(1) + 'ms' : '–'),
                 );
                 rows.push(
                     legRow(
-                        escapeHtml(t('stream.statLegMeasured')),
+                        t('stream.statLegMeasured'),
                         m.count > 0
                             ? m.avg.toFixed(1) + ' / ' + m.percentile(0.99).toFixed(1) + 'ms'
                             : '–',
@@ -7575,9 +7544,7 @@ export class StreamView {
             // picture on the browser side. Shown, not added — audio and video
             // are independent paths, and the total is the picture's.
             if (this._audioJbMs >= 0 && now - this._audioJbAt < 4000) {
-                rows.push(
-                    legRow(escapeHtml(t('stream.statLegAudio')), this._audioJbMs.toFixed(0) + 'ms'),
-                );
+                rows.push(legRow(t('stream.statLegAudio'), this._audioJbMs.toFixed(0) + 'ms'));
                 // Its floor (target / minimum NetEq held), the arrival jitter
                 // and the share of sound made up — the crackle — last second.
                 const a = this._audioStats.last;
@@ -7585,7 +7552,7 @@ export class StreamView {
                     const ms = (v) => (v >= 0 ? v.toFixed(0) : '–');
                     rows.push(
                         legRow(
-                            escapeHtml(t('stream.statLegAudioDetail')),
+                            t('stream.statLegAudioDetail'),
                             ms(a.targetMs) +
                                 ' / ' +
                                 ms(a.minimumMs) +
@@ -7598,7 +7565,7 @@ export class StreamView {
                     );
                 }
             }
-            if (haveLatency) latencyDetail = rows.join('');
+            latencyDetail = rows;
             // The headline: the frame log's measure where there is one, the
             // picture's age while it is frozen, the sum otherwise (25/10/2026:
             // the sum said 78 ms while the frames came 4 s late).
@@ -7624,19 +7591,9 @@ export class StreamView {
                 latencyP99Ms = head.p99Ms;
             }
         }
-        const showDetail = this._latencyDetail && latencyDetail !== '';
-        html +=
-            '<div class="stats-row stats-latency-row">' +
-            '<span class="stats-label">' +
-            t('stream.statLatency') +
-            '</span>' +
-            '<span class="stats-value stats-latency">' +
-            avgLatency +
-            '</span>' +
-            '</div>';
-        if (showDetail) {
-            html += '<div class="stats-latency-detail">' + latencyDetail + '</div>';
-        }
+        const showDetail = !!this._latencyDetail;
+        add('latency', t('stream.statLatency'), avgLatency);
+        statRows.push(...latencyDetail);
 
         // ── Frame loss, split by who lost them (mirrors moonlight-qt) ────────
         // Two different faults that both read as "it stutters", and the fix for
@@ -7657,59 +7614,29 @@ export class StreamView {
         // path posts its own; the main-thread path prunes its windows on read).
         // Diagnostic reading, not a health light — lives behind the same click
         // that expands the latency breakdown.
-        const diagSnap = isMedia ? null : this._workerDiag || this._diag.snapshot();
-        if (!isMedia && showDetail) {
-            const span =
-                this._lastFrameId >= 0 && this._firstFrameId >= 0
-                    ? this._lastFrameId - this._firstFrameId + 1
-                    : 0;
-            const lossPct = span > 0 ? (this.stats.networkLost / span) * 100 : 0;
-            const staleDrops = diagSnap.dropStale || 0;
-            const jitterPct = this.stats.decoded > 0 ? (staleDrops / this.stats.decoded) * 100 : 0;
-            const lossRows = [
-                { key: 'statLossNetwork', pct: lossPct },
-                { key: 'statLossJitter', pct: jitterPct },
-            ];
-            for (const row of lossRows) {
-                html +=
-                    '<div class="stats-row">' +
-                    '<span class="stats-label">' +
-                    escapeHtml(t('stream.' + row.key)) +
-                    '</span>' +
-                    '<span class="stats-value">' +
-                    row.pct.toFixed(2) +
-                    '%</span>' +
-                    '</div>';
-            }
-            // How often the picture had to be put back: decoder rebuilds,
-            // silences past the starvation window, ride-outs that gave up.
-            // Counts, not rates — each one was a visible freeze.
-            const tStats = (this.webrtc && this.webrtc.stats) || {};
-            html +=
-                '<div class="stats-row">' +
-                '<span class="stats-label">' +
-                escapeHtml(t('stream.statRecovery')) +
-                '</span>' +
-                '<span class="stats-value">' +
+        if (!isMedia) {
+            add(
+                'lossNetwork',
+                t('stream.statLossNetwork'),
+                span > 0 ? ((this.stats.networkLost / span) * 100).toFixed(2) + '%' : '–',
+            );
+            add('lossJitter', t('stream.statLossJitter'), drops.toFixed(2) + '%');
+            const transportStats = this.webrtc?.stats || {};
+            add(
+                'recovery',
+                t('stream.statRecovery'),
                 (this.stats.recoveries || 0) +
-                ' · ' +
-                (tStats.stalls || 0) +
-                ' · ' +
-                (tStats.rideOutFailed || 0) +
-                '</span>' +
-                '</div>';
-            // Times the link stopped carrying anything, in either direction,
-            // and the longest of them — what a latency average cannot show.
+                    ' · ' +
+                    (transportStats.stalls || 0) +
+                    ' · ' +
+                    (transportStats.rideOutFailed || 0),
+            );
             const fz = this._linkFreezes;
-            html +=
-                '<div class="stats-row">' +
-                '<span class="stats-label">' +
-                escapeHtml(t('stream.statFreezes')) +
-                '</span>' +
-                '<span class="stats-value">' +
-                (fz && fz.n > 0 ? fz.n + ' · ' + Math.round(fz.maxMs) + 'ms' : '0') +
-                '</span>' +
-                '</div>';
+            add(
+                'freezes',
+                t('stream.statFreezes'),
+                fz?.n > 0 ? fz.n + ' · ' + Math.round(fz.maxMs) + 'ms' : '0',
+            );
         }
 
         // ── Pipeline observations ───────────────────────────────────────────
@@ -7724,9 +7651,7 @@ export class StreamView {
         if (!isMedia) {
             if (this._perfDiag) {
                 const diagLine = this._perfDiagLine(diagSnap, fps, now);
-                if (showDetail) {
-                    html += '<div class="stats-diag">' + escapeHtml(diagLine) + '</div>';
-                }
+                add('pipeline', '', diagLine);
                 if (now - this._lastDiagLogMs > 1000) {
                     this._lastDiagLogMs = now;
                     console.log('[perf] ' + diagLine);
@@ -7734,9 +7659,7 @@ export class StreamView {
             }
         }
 
-        html += '</div>';
-
-        this._statsBodyEl.innerHTML = html;
+        this._statsPanel.update(statRows);
 
         // ── The last minute, under the numbers ──────────────────────────────
         // Sampled on EVERY tick, whether or not the breakdown is open: the
@@ -9462,6 +9385,8 @@ export class StreamView {
         document.addEventListener('visibilitychange', this._onVisibilityChange);
         // All platforms: keep Escape inside the host while in fullscreen.
         document.addEventListener('fullscreenchange', this._onFsChangeLock);
+        // Launch can enter fullscreen before this view and its listener exist.
+        if (document.fullscreenElement) this._syncKeyboardLock();
 
         // Debug mode switched on in Admin after this page loaded (an iPad web
         // app left open for days, 27/10/2026): the console mirror was off, and
@@ -10766,13 +10691,7 @@ export class StreamView {
         window.removeEventListener('focus', this._onWindowFocus);
         document.removeEventListener('visibilitychange', this._onVisibilityChange);
         document.removeEventListener('fullscreenchange', this._onFsChangeLock);
-        // Release the keyboard lock if still held (e.g. quit while fullscreen).
-        if (this._keyboardLocked && navigator.keyboard && navigator.keyboard.unlock) {
-            try {
-                navigator.keyboard.unlock();
-            } catch (e) {}
-            this._keyboardLocked = false;
-        }
+        this._releaseKeyboardLock();
         if (this.streamEl) {
             this.streamEl.removeEventListener('contextmenu', this._onContextMenu);
             // Touch events (mobile) — bound to the whole overlay
@@ -10870,6 +10789,7 @@ export class StreamView {
      * for the retiring view to let go (see activate()).
      */
     _autoCapturePointer() {
+        if (this._qualityPanel?.el) return;
         if (!this._gamingMode || !this.inputEl || this.pointerLocked || !this._mouseAllowed) return;
         if (document.pointerLockElement && document.pointerLockElement !== this.inputEl) return;
         try {
@@ -10896,7 +10816,8 @@ export class StreamView {
      */
     _armPointerCapture() {
         if (this._pointerCaptureArmed || !this._gamingMode) return;
-        this._pointerCaptureArmed = () => {
+        this._pointerCaptureArmed = (event) => {
+            if (StreamView.isLocalKeyboardTarget(event.target)) return;
             this._disarmPointerCapture();
             this._autoCapturePointer();
         };
@@ -11046,7 +10967,8 @@ export class StreamView {
         if (!el || typeof el.closest !== 'function') return false;
         return !!el.closest(
             'input, textarea, select, [contenteditable="true"], ' +
-                '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay',
+                '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay, ' +
+                '.stream-stats-overlay, .stream-fs-controls, .stream-quality-btn',
         );
     }
 
@@ -14159,6 +14081,13 @@ export class StreamView {
                 statsOn: () => !!(this._showPerfStats && !this._statsClosed),
                 onResume: () => this._closeRemoteMenu(),
                 onStats: () => this._toggleStatsFromMenu(),
+                onQuality:
+                    !this._playerMode && this.onQualityChange
+                        ? () => {
+                              this._closeRemoteMenu();
+                              StreamViewQuality.prototype._openQualityPanel.call(this);
+                          }
+                        : null,
                 pointerOn: () => this._remotePointerOn,
                 onPointer: () => this._toggleRemotePointer(),
                 onStop: () => {
@@ -14189,6 +14118,8 @@ export class StreamView {
         } else {
             this._showPerfStats = true;
             this._statsClosed = false;
+            this._statsToggleBtn?.setAttribute('aria-pressed', 'true');
+            rememberStatsVisibility(true);
             // The refresh never unhides the card (only the first frame does):
             // shown again here, or a second press would leave it hidden.
             if (this._overlayEl && this._firstFrameRendered) {
@@ -14345,6 +14276,7 @@ export class StreamView {
 
     /** quit()'s body: everything between the guard and the hand-back. */
     async _quitTeardown({ silent, takenOver, retire, keepHostSession, quitApp, dualFailed }) {
+        this._qualityPanel?.close({ dispose: !retire });
         // Exit fullscreen if active (before unbinding events).
         // Covers both standard Fullscreen API and iOS webkitExitFullscreen.
         // Also exit CSS fallback fullscreen if active.
@@ -14767,6 +14699,7 @@ export class StreamView {
     }
 
     destroy() {
+        this._qualityPanel?.close({ dispose: true });
         if (this._ultraPlayer) {
             this._ultraPlayer.destroy();
             this._ultraPlayer = null;
@@ -14979,6 +14912,7 @@ for (const Mixin of [
     StreamViewTouchPad,
     StreamViewPen,
     StreamViewFullscreen,
+    StreamViewQuality,
 ]) {
     for (const name of Object.getOwnPropertyNames(Mixin.prototype)) {
         if (name === 'constructor') continue;

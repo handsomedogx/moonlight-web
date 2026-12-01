@@ -21,6 +21,8 @@
 #include "common/DesktopSession.h"
 #include "common/Edition.h"
 #include "common/Logger.h"
+#include "common/OwnerAccount.h"
+#include "common/PrivilegedPlace.h"
 #include "server/AppSettings.h"
 
 #include <QCoreApplication>
@@ -30,6 +32,7 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <string>
 
 #if defined(Q_OS_WIN)
 #ifndef NOMINMAX
@@ -38,6 +41,7 @@
 #include <windows.h>
 #include <comdef.h>
 #include <taskschd.h>
+#include <sddl.h>
 #endif
 
 namespace Autostart {
@@ -371,6 +375,7 @@ template <typename T> struct ComPtr
 struct Bstr
 {
     BSTR b;
+    Bstr() : b(nullptr) {}
     explicit Bstr(const QString& s)
         : b(SysAllocString(reinterpret_cast<const OLECHAR*>(s.utf16())))
     {}
@@ -442,12 +447,32 @@ QString commandLineArgument(const QString& arg)
     return QLatin1Char('"') + arg + QLatin1Char('"');
 }
 
-// DOMAIN\user for the principal, the way the installer writes it.
+// Use the token identity: elevation must not register a task for an account
+// named by inherited environment variables. The scheduler accepts a SID.
 QString currentUser()
 {
-    const QString domain = qEnvironmentVariable("USERDOMAIN");
-    const QString name = qEnvironmentVariable("USERNAME");
-    return domain.isEmpty() ? name : domain + QLatin1Char('\\') + name;
+    return mw::place::currentUserSid();
+}
+
+bool isCurrentUser(const QString& identity)
+{
+    const QString sid = currentUser();
+    if (mw::owneraccount::same(identity, sid)) return true;
+    const auto name = identity.toStdWString();
+    DWORD sidSize = 0, domainSize = 0;
+    SID_NAME_USE use;
+    LookupAccountNameW(nullptr, name.c_str(), nullptr, &sidSize, nullptr, &domainSize, &use);
+    if (!sidSize) return false;
+    QByteArray accountSid(static_cast<qsizetype>(sidSize), '\0');
+    std::wstring domain(domainSize, L'\0');
+    if (!LookupAccountNameW(nullptr, name.c_str(), accountSid.data(), &sidSize,
+                            domain.data(), &domainSize, &use))
+        return false;
+    LPWSTR text = nullptr;
+    if (!ConvertSidToStringSidW(accountSid.data(), &text)) return false;
+    const bool same = mw::owneraccount::same(QString::fromWCharArray(text), sid);
+    LocalFree(text);
+    return same;
 }
 
 } // namespace
@@ -462,11 +487,13 @@ bool installLoginItem()
 
     // The definition the installer registers (RegisterLogonTask in
     // moonlightweb.iss), element for element: a logon trigger for this user,
-    // run with the interactive token at least privilege — so the task is the
-    // user's own and needs no elevation to write, read or drop — relaunched
+    // run with the user's highest interactive token — registration happens
+    // in the elevated desktop server — relaunched
     // up to three times a minute apart if it crashes, never stopped for
     // running long, and a second launch ignored while one is up.
-    const QString user = xmlEscape(currentUser());
+    const QString account = currentUser();
+    if (account.isEmpty()) return false;
+    const QString user = xmlEscape(account);
     const QString exe =
         xmlEscape(QDir::toNativeSeparators(QCoreApplication::applicationFilePath()));
     QStringList args;
@@ -479,7 +506,7 @@ bool installLoginItem()
             "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>%1</UserId></LogonTrigger>"
             "</Triggers>"
             "<Principals><Principal id=\"Author\"><UserId>%1</UserId>"
-            "<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"
+            "<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel>"
             "</Principal></Principals>"
             "<Settings>"
             "<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>"
@@ -542,7 +569,71 @@ bool isLoginItemInstalled()
     return SUCCEEDED(root->GetTask(name.b, task.out()));
 }
 
-void refreshLoginItem() {}
+void refreshLoginItem()
+{
+    ComScope com;
+    if (!com.usable()) return;
+    ComPtr<ITaskService> service;
+    ComPtr<ITaskFolder> root;
+    if (!openRootFolder(service, root)) return;
+    Bstr name(taskName());
+    ComPtr<IRegisteredTask> task;
+    if (FAILED(root->GetTask(name.b, task.out()))) return;
+    ComPtr<ITaskDefinition> definition;
+    ComPtr<IPrincipal> principal;
+    if (FAILED(task->get_Definition(definition.out())) ||
+        FAILED(definition->get_Principal(principal.out()))) return;
+    Bstr user;
+    TASK_LOGON_TYPE logon;
+    TASK_RUNLEVEL_TYPE level;
+    if (FAILED(principal->get_UserId(&user.b)) ||
+        !isCurrentUser(QString::fromWCharArray(user.b)) ||
+        FAILED(principal->get_LogonType(&logon)) || logon != TASK_LOGON_INTERACTIVE_TOKEN ||
+        FAILED(principal->get_RunLevel(&level))) return;
+
+    ComPtr<IActionCollection> actions;
+    ComPtr<IAction> action;
+    ComPtr<IExecAction> exec;
+    LONG count = 0;
+    if (FAILED(definition->get_Actions(actions.out())) ||
+        FAILED(actions->get_Count(&count)) || count != 1 ||
+        FAILED(actions->get_Item(1, action.out())) ||
+        FAILED(action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(exec.out())))) return;
+    Bstr path;
+    if (FAILED(exec->get_Path(&path.b))) return;
+    QString oldPath = QString::fromWCharArray(path.b);
+    if (oldPath.startsWith(QLatin1Char('"')) && oldPath.endsWith(QLatin1Char('"')))
+        oldPath = oldPath.mid(1, oldPath.size() - 2);
+    const QString executable = QCoreApplication::applicationFilePath();
+    if (QFileInfo(oldPath).fileName().compare(QFileInfo(executable).fileName(),
+                                              Qt::CaseInsensitive) != 0) return;
+    const bool moved = QDir::cleanPath(QDir::fromNativeSeparators(oldPath)).compare(
+        QDir::cleanPath(executable), Qt::CaseInsensitive) != 0;
+    if (level == TASK_RUNLEVEL_HIGHEST && !moved) return;
+    VARIANT_BOOL enabled;
+    ComPtr<ITaskSettings> settings;
+    if (FAILED(task->get_Enabled(&enabled)) ||
+        FAILED(definition->get_Settings(settings.out())) ||
+        FAILED(settings->put_Enabled(enabled))) return;
+
+    // Update the existing definition: retain enabled/disabled state, arguments,
+    // triggers and custom settings. Never create an item the user removed.
+    Bstr newPath(QDir::toNativeSeparators(executable));
+    HRESULT hr = principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
+    if (SUCCEEDED(hr)) hr = exec->put_Path(newPath.b);
+    VARIANT none;
+    VariantInit(&none);
+    ComPtr<IRegisteredTask> registered;
+    if (SUCCEEDED(hr))
+        hr = root->RegisterTaskDefinition(name.b, definition.p, TASK_UPDATE | TASK_IGNORE_REGISTRATION_TRIGGERS,
+                                          none, none, TASK_LOGON_INTERACTIVE_TOKEN, none, registered.out());
+    if (FAILED(hr))
+        Logger::warning(QStringLiteral("Autostart: upgrading task %1 failed: %2")
+                            .arg(taskName(), hresultText(hr)));
+    else
+        Logger::info(QStringLiteral("Autostart: task %1 upgraded to highest privileges at %2")
+                         .arg(taskName(), executable));
+}
 
 #endif
 

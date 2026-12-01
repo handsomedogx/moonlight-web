@@ -26,9 +26,8 @@
  *  - Windows: the logon Scheduled Task named after the edition (`MoonlightWeb`
  *    / `MoonlightWebDev`), the very task the Inno Setup installer registers
  *    when its "Start at logon" box is ticked. Driven here through the Task
- *    Scheduler COM API, so no `schtasks` process and no elevation: a task a
- *    user created (or an installer created for that user) is that user's to
- *    change.
+ *    Scheduler COM API from the elevated desktop server. The task runs with
+ *    HighestAvailable so elevated windows accept remote input after login.
  *  - macOS: a per-user LaunchAgent (~/Library/LaunchAgents/com.moonlightweb.agent.plist,
  *    relaunch on crash only), the one the .pkg postinstall writes as well.
  *  - Linux: an XDG autostart entry (~/.config/autostart/moonlightweb.desktop).
@@ -64,7 +63,9 @@ bool isLoginItemInstalled();
 /// Rewrite an installed login item that no longer says what this version
 /// would write (Linux: the launcher that carries the capture capabilities, not
 /// the bare binary an earlier version named). Nothing when none is installed,
-/// and nothing on Windows and macOS, whose installers own the item. On Linux,
+/// Windows: upgrade the current user's existing interactive task to highest
+/// privileges and the current executable, keeping its arguments and settings.
+/// Nothing on macOS. On Linux,
 /// an `env NAME=value …` the user put in front of the program on the Exec=
 /// line is part of what this version would write, so it stays; so it does when
 /// installLoginItem() rewrites an entry already there (AutostartEntry.h).

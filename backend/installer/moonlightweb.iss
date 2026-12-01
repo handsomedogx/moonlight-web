@@ -968,7 +968,7 @@ begin
     '  <RegistrationInfo><Author>MoonlightWeb</Author></RegistrationInfo>' + #13#10 +
     '  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>' + user + '</UserId></LogonTrigger></Triggers>' + #13#10 +
     '  <Principals><Principal id="Author">' +
-    '<UserId>' + user + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>' +
+    '<UserId>' + user + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel>' +
     '</Principal></Principals>' + #13#10 +
     // Element order follows the Task Scheduler schema (schtasks /XML is strict).
     '  <Settings>' +
@@ -1589,7 +1589,7 @@ begin
     Exec(ExpandConstant('{sys}\net.exe'), 'start {#MyAppName}', '', SW_HIDE,
          ewWaitUntilTerminated, rc)
   // A Setup run as the system starts no server of its own: only the person's
-  // logon task can, as that person, at its least-privileged level. Without
+  // logon task can, as that person, at its highest available level. Without
   // one, nothing starts. Nobody's first steps to follow either.
   else if SetupIsSystem then begin
     followFirstRun := False;
@@ -1604,17 +1604,14 @@ begin
     end;
   end
   // On an update this setup is itself running elevated (started by the app
-  // through the "MoonlightWeb Update" task), so Exec'ing the exe here would
-  // leave the server running as administrator until the next logon. Going
-  // through the logon task instead brings it back at its normal, least
-  // privileged level.
+  // through the "MoonlightWeb Update" task). Use the logon task to preserve
+  // its interactive account and highest available privileges.
   else if UpdateMode and LogonTaskExists() then
     Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
   else begin
     // Start the windowless tray server now so provisioning.json is read and
-    // the A-record runs, as the person who started Setup: the server never
-    // gets Setup's rights. What it needs them for was done above, by Setup
-    // (firewall rule, drivers, tasks, service). ewNoWait: it keeps running
+    // the A-record runs, as the person who started Setup. The desktop server
+    // requests elevation itself before initializing. ewNoWait: it keeps running
     // after setup exits. --autostart: an automatic launch must not open the
     // browser itself — the [Run] "open the admin page" checkbox owns that.
     startAs := AskStartAs();
@@ -1631,7 +1628,7 @@ begin
       if startAs = 8 then followFirstRun := False;
     end else if LogonTaskExists() then
       // Nobody with their own rights only started Setup: the logon task
-      // starts the server at its least-privileged level.
+      // starts the server with highest available privileges.
       Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
     else begin
       ServerNotStarted := True;

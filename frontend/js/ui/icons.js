@@ -56,6 +56,10 @@ export const Icons = {
     fullscreen: svg(
         '<path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>',
     ),
+    exitFullscreen: svg('<path d="M3 8h5V3M16 3v5h5M21 16h-5v5M8 21v-5H3"/>'),
+    quality: svg(
+        '<path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+    ),
     // Kebab (⋮) — per-host options menu (remove, …)
     menu: svg(
         '<circle cx="12" cy="5" r="1.4" fill="currentColor"/>' +

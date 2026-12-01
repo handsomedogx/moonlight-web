@@ -137,6 +137,7 @@
 #include "backend/VirtualDisplayApply.h"
 #include "backend/VirtualHidApply.h"
 #include "common/InheritedEnvironment.h"
+#include "common/WindowsElevation.h"
 #include "common/LoopbackKey.h"
 #include "network/UpdateApply.h"
 #include "backend/VirtualDisplayJob.h"
@@ -1838,7 +1839,7 @@ static void claimOwnHoleWhenAsked(RouterPortAllocator& routerPorts, StreamWorker
                         << (mw::quitting() ? "the server quits" : "a newer launch on the slot");
                 return;
             }
-            if (mw::edition::lanOnly()) {
+            if (mw::edition::lanOnly() && !mw::edition::lanUpnp()) {
                 qInfo() << "[Session] No router hole for this stream — LAN only";
                 live->sendIceMuxHole(QString(), 0);
                 return;
@@ -1954,6 +1955,14 @@ int main(int argc, char* argv[])
     // process's token, the same way and as early as the verb above.
     if (argc == 2 && argv[1] && qstrcmp(argv[1], "--setup-account") == 0)
         return static_cast<int>(mw::owneraccount::setupAccount(mw::place::currentUserSid()));
+#endif
+
+    // Elevate only the desktop server, before Qt, settings, logs or the
+    // instance lock are touched. Helpers retain their caller's token/stdio.
+#ifdef Q_OS_WIN
+    if (mw::elevation::required(argc, argv, mw::inheritedenv::startedElevated(),
+                                !qEnvironmentVariableIsEmpty("MW_SERVICE")))
+        return mw::elevation::relaunch();
 #endif
 
     // First, while this is still the only thread: if the Linux launcher handed
@@ -2190,9 +2199,14 @@ int main(int argc, char* argv[])
                      "MW_DOMAIN=moonlightweb.top to target production");
     }
     applyEmbeddedEnvDefaults();
-    if (mw::edition::lanOnly())
-        Logger::info("[LAN-only] MW_LAN_ONLY is set: no rendezvous line, no STUN, no UPnP, no "
+    if (mw::edition::lanOnly()) {
+        Logger::info("[LAN-only] MW_LAN_ONLY is set: no rendezvous line, no STUN, no "
                      "update check — Internet Access requests are refused");
+        Logger::info(mw::edition::lanUpnp()
+                         ? "[LAN-UPnP] Local UDP media mappings enabled; tunnel/TCP/80/443 "
+                           "mappings remain disabled"
+                         : "[LAN-only] Automatic router mappings disabled");
+    }
 
     // Parse command line
     QCommandLineParser parser;

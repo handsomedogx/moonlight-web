@@ -88,15 +88,19 @@ void registerAuthStatusRoute(RestRouter& router, AuthManager& authManager, AuthS
             }
             obj["authenticated"] = auth;
             if (!auth) {
-                obj["remaining"] = authManager.remainingAttempts(
-                    AuthManager::attemptAddress(req.clientAddress, req.headers));
-                int lockoutSecs = authManager.lockoutSeconds(
-                    AuthManager::attemptAddress(req.clientAddress, req.headers));
+                const QString address = AuthManager::attemptAddress(req.clientAddress, req.headers);
+                const bool password = authManager.accessPasswordEnabled();
+                obj["remaining"] = password ? authManager.accessPasswordRemaining(address)
+                                             : authManager.remainingAttempts(address);
+                const int lockoutSecs = password ? authManager.accessPasswordLockout(address)
+                                                  : authManager.lockoutSeconds(address);
                 if (lockoutSecs > 0) obj["lockout_seconds"] = lockoutSecs;
             }
         }
 
-        obj["requires_pin"] = !trustedWithoutPin;
+        obj["access_password_enabled"] = authManager.accessPasswordEnabled();
+        obj["password_session"] = authManager.isPasswordSession(authedToken);
+        obj["requires_pin"] = !trustedWithoutPin && !authManager.accessPasswordEnabled();
         obj["active_sessions"] = authManager.activeSessionCount();
         obj["cert_auth_enabled"] = authManager.certAuthEnabled();
         // Tells the frontend to offer the admin page behind a password prompt.

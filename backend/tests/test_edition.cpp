@@ -82,11 +82,35 @@ void run_edition_tests()
     CHECK(!lanOnlyFrom("off"));
 
     // The runner embeds nothing, so the environment alone decides.
+    const QByteArray savedLanUpnp = qgetenv("MW_LAN_UPNP");
+    qunsetenv("MW_LAN_UPNP");
     qputenv("MW_LAN_ONLY", "1");
     CHECK(lanOnly());
     CHECK(lanOnlyRefusal().contains(QStringLiteral("MW_LAN_ONLY")));
+    CHECK(!lanUpnp());
+    CHECK(!routerMappingAllowed(true, true));
+    CHECK(!routerMappingAllowed(true, false));
+    qputenv("MW_LAN_UPNP", "1");
+    CHECK(lanOnly());
+    CHECK(lanUpnp());
+    CHECK(routerMappingAllowed(true, false));
+    CHECK(routerMappingAllowed(true, true));
+    CHECK(!routerMappingAllowed(false, false));
+    CHECK(!routerMappingAllowed(false, true));
+    qputenv("MW_LAN_UPNP", "false");
+    CHECK(!lanUpnp());
+    CHECK(!routerMappingAllowed(true, true));
+    qputenv("MW_LAN_UPNP", "1");
     qputenv("MW_LAN_ONLY", "0");
     CHECK(!lanOnly());
+    CHECK(!lanUpnp());
+    CHECK(!routerMappingAllowed(true, false));
+    CHECK(routerMappingAllowed(true, true));
+    CHECK(!routerMappingAllowed(false, true));
+    if (savedLanUpnp.isNull())
+        qunsetenv("MW_LAN_UPNP");
+    else
+        qputenv("MW_LAN_UPNP", savedLanUpnp);
     qunsetenv("MW_LAN_ONLY");
     CHECK(!lanOnly());
 

@@ -51,9 +51,37 @@ const STORE = 'keys';
  * second machine would present a different host key, be refused as a
  * substitution, and simply stop working. Hence the id in the record name there.
  */
-function recordId(forHost) {
+function permanentRecordId(forHost) {
     const hostId = forHost || tunnelHostId();
     return hostId ? `mw-bind-v1:${hostId}` : 'mw-bind-v1';
+}
+
+function recordId(forHost) {
+    const base = permanentRecordId(forHost);
+    try {
+        return sessionStorage.getItem(`mw-temp-key:${base}`) || base;
+    } catch {
+        return base;
+    }
+}
+
+/** Isolate password logins from remembered keys, retaining the key across tab reloads. */
+export function beginTemporaryIdentity() {
+    const base = permanentRecordId();
+    const marker = `mw-temp-key:${base}`;
+    if (!sessionStorage.getItem(marker)) {
+        const nonce = new Uint8Array(16);
+        crypto.getRandomValues(nonce);
+        sessionStorage.setItem(marker, `${base}:temporary:${base64Url(nonce)}`);
+    }
+}
+
+/** The browser key alone grants no access; remove it and its tab pointer on logout. */
+export async function clearTemporaryIdentity() {
+    const marker = `mw-temp-key:${permanentRecordId()}`;
+    if (!sessionStorage.getItem(marker)) return;
+    await clearIdentity();
+    sessionStorage.removeItem(marker);
 }
 
 const PROTOCOL = 'MW-BIND-v1';
@@ -365,7 +393,12 @@ export async function clearIdentity() {
     if (onPlainLoopback() || !globalThis.indexedDB) return;
     try {
         const db = await openDb();
-        await dbPut(db, recordId(), undefined);
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE, 'readwrite');
+            tx.objectStore(STORE).delete(recordId());
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
     } catch {
         /* nothing to clear */
     }

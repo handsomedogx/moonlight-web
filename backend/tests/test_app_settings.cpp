@@ -4,6 +4,7 @@
 #include "test_framework.h"
 #include "server/AppSettings.h"
 #include "common/Logger.h"
+#include "common/Edition.h"
 
 #include "mw/native/VideoPipeline.h"
 
@@ -201,6 +202,17 @@ void run_app_settings_tests()
     // A LAN-only instance reads it as off, whatever the file says.
     qputenv("MW_LAN_ONLY", "1");
     CHECK_EQ(s.internetAccessEnabled(), false);
+    const QByteArray savedLanUpnp = qgetenv("MW_LAN_UPNP");
+    qputenv("MW_LAN_UPNP", "1");
+    CHECK_EQ(s.internetAccessEnabled(), false);
+    CHECK(!mw::edition::routerMappingAllowed(s.upnpEnabled(), s.internetAccessEnabled()));
+    s.setUpnpEnabled(true);
+    CHECK(mw::edition::routerMappingAllowed(s.upnpEnabled(), s.internetAccessEnabled()));
+    s.setUpnpEnabled(false);
+    if (savedLanUpnp.isNull())
+        qunsetenv("MW_LAN_UPNP");
+    else
+        qputenv("MW_LAN_UPNP", savedLanUpnp);
     qunsetenv("MW_LAN_ONLY");
     CHECK_EQ(s.internetAccessEnabled(), true);
     s.setCertAuthEnabled(true);

@@ -517,6 +517,12 @@ cmd //c backend/build_msvc.bat
 > Both scripts auto‑init the git submodules on first run and drop the binary in `build/`.
 > If CMake can't find Qt, pass `-DCMAKE_PREFIX_PATH=<Qt kit>` (or set `QTDIR`), e.g. `C:/Qt/6.11.0/msvc2022_64`.
 
+**This fork's source builds default to direct LAN/campus access**
+(`MW_DEFAULT_LAN_ONLY=ON`): the web UI stays local and no upstream introduction,
+STUN, update or metrics service is contacted. An independent domain can reach
+the host through your own router; see [Campus direct access](docs/wiki/Campus-Direct-Access.md).
+Use `--dev` while developing to keep the installed version's settings and ports separate.
+
 👉 **Full developer setup** — tools, Qt components, **Qt Creator** kit, frontend tests and the PR workflow — is in **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
 ### LAN‑only dev environment for a fork (with Claude Code)

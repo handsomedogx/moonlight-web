@@ -142,6 +142,8 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     server.router()->get("/api/internet/status", [&, rendezvousStatus](const HttpRequest& req) {
         QJsonObject obj = internetAccess.statusJson();
         obj[QStringLiteral("lan_only")] = mw::edition::lanOnly();
+        obj[QStringLiteral("lan_upnp_enabled")] =
+            mw::edition::lanUpnp() && appSettings.upnpEnabled();
         const QJsonObject rdv = rendezvousStatus ? rendezvousStatus() : QJsonObject();
         if (rendezvousStatus) obj[QStringLiteral("rendezvous")] = rdv;
         // The admin UI runs on localhost and needs the full payload. Remote
@@ -201,7 +203,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
                 respond(HttpResponse::error(403, "Only available from localhost"));
                 return;
             }
-            if (mw::edition::lanOnly()) {
+            if (mw::edition::lanOnly() && !mw::edition::lanUpnp()) {
                 respond(HttpResponse::error(409, mw::edition::lanOnlyRefusal()));
                 return;
             }
@@ -1423,6 +1425,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["gaming_mode"] = appSettings.gamingMode();
         obj["show_performance_stats"] = appSettings.showPerformanceStats();
         obj["upnp_enabled"] = appSettings.upnpEnabled();
+        obj["lan_upnp_enabled"] = mw::edition::lanUpnp() && appSettings.upnpEnabled();
         obj["stun_server"] = appSettings.stunServer();
         obj["internet_access_enabled"] = appSettings.internetAccessEnabled();
         QString transportMode = appSettings.transportMode();

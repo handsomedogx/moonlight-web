@@ -356,6 +356,16 @@ public:
         // time, so that those that come meanwhile do not wait for the sweep.
         RouterPortCore::SweepCount count;
         m_Sweep = m_Core->sweepList(&count);
+        if (mw::edition::lanOnly()) {
+            // This mode manages UDP media only, including stale entries. In
+            // particular, leave an earlier TCP 443 mapping for its own mode.
+            m_Sweep.erase(std::remove_if(m_Sweep.begin(), m_Sweep.end(),
+                                         [](const mw::routerholes::Hole& hole) {
+                                             return hole.tcp ||
+                                                    hole.kind == mw::routerholes::Kind::Tunnel;
+                                         }),
+                          m_Sweep.end());
+        }
         // Numbers only, never which of this machine's addresses was seen
         if (m_Record)
             Logger::info(QStringLiteral("[UPNP] Sweep: %1 line(s) to look at, of %2; %3 noted "
@@ -422,6 +432,18 @@ public:
         QMetaObject::invokeMethod(
             m_Owner, [o = m_Owner, token, result]() { o->onClaimed(token, result); },
             Qt::QueuedConnection);
+    }
+
+    void refreshAddress()
+    {
+        if (!m_Upnp || closing()) return;
+        const QString ip = QString::fromStdString(m_Upnp->getExternalIPAddress());
+        const QHostAddress address(ip);
+        if (address.protocol() != QAbstractSocket::IPv4Protocol || address.toIPv4Address() == 0 ||
+            address.toIPv4Address() == 0xffffffff || address.isLoopback() || address.isMulticast())
+            return;
+        QMetaObject::invokeMethod(
+            m_Owner, [o = m_Owner, ip]() { o->onAddressChanged(ip); }, Qt::QueuedConnection);
     }
 
     void renew()
@@ -603,7 +625,18 @@ private:
 RouterPortAllocator::RouterPortAllocator(AppSettings* settings, QObject* parent)
     : QObject(parent)
     , m_Settings(settings)
-{}
+{
+    if (mw::edition::lanUpnp()) {
+        auto* addressTimer = new QTimer(this);
+        addressTimer->setInterval(30000);
+        connect(addressTimer, &QTimer::timeout, this, [this]() {
+            if (!enabled() || m_State != GatewayState::Ready || m_Closing.load()) return;
+            QMetaObject::invokeMethod(
+                m_Worker, [w = m_Worker]() { w->refreshAddress(); }, Qt::QueuedConnection);
+        });
+        addressTimer->start();
+    }
+}
 
 RouterPortAllocator::~RouterPortAllocator()
 {
@@ -637,7 +670,8 @@ void RouterPortAllocator::releaseBeforeExit(int budgetMs)
 
 bool RouterPortAllocator::enabled() const
 {
-    return m_Settings->upnpEnabled() && m_Settings->internetAccessEnabled();
+    return mw::edition::routerMappingAllowed(m_Settings->upnpEnabled(),
+                                             m_Settings->internetAccessEnabled());
 }
 
 void RouterPortAllocator::ensureStarted()
@@ -649,7 +683,7 @@ void RouterPortAllocator::ensureStarted()
 
 void RouterPortAllocator::discover()
 {
-    if (mw::edition::lanOnly() || m_Closing.load()) return;
+    if ((mw::edition::lanOnly() && !mw::edition::lanUpnp()) || m_Closing.load()) return;
     if (m_State == GatewayState::Unknown) {
         startWorker();
         return;
@@ -659,7 +693,7 @@ void RouterPortAllocator::discover()
     // for the router afresh.
     m_State = GatewayState::Discovering;
     Startup startup = startupOf(*m_Settings);
-    startup.probe443 = m_Probe443;
+    startup.probe443 = mw::edition::lanOnly() ? nullptr : m_Probe443;
     QMetaObject::invokeMethod(
         m_Worker, [w = m_Worker, startup]() { w->start(startup); }, Qt::QueuedConnection);
 }
@@ -675,7 +709,7 @@ void RouterPortAllocator::startWorker()
     m_Thread->start();
 
     Startup startup = startupOf(*m_Settings);
-    startup.probe443 = m_Probe443;
+    startup.probe443 = mw::edition::lanOnly() ? nullptr : m_Probe443;
     QMetaObject::invokeMethod(
         m_Worker, [w = m_Worker, startup]() { w->start(startup); }, Qt::QueuedConnection);
 }
@@ -686,9 +720,12 @@ void RouterPortAllocator::onDiscovered(bool ok, const QString& publicIp, const Q
     if (!ok) {
         m_State = GatewayState::Missing;
         if (m_Misses == 0)
-            Logger::info(QStringLiteral("[UPNP] No IGD — tunnel connections will rely on their "
-                                        "reflexive address, streams on STUN alone; looking "
-                                        "again in the background"));
+            Logger::info(mw::edition::lanOnly()
+                             ? QStringLiteral("[UPNP] No IGD — no campus UDP address available; "
+                                              "looking again in the background")
+                             : QStringLiteral("[UPNP] No IGD — tunnel connections will rely on "
+                                              "their reflexive address, streams on STUN alone; "
+                                              "looking again in the background"));
         ++m_Misses;
         scheduleRediscovery();
         emit gatewayMissing();
@@ -715,6 +752,17 @@ void RouterPortAllocator::onDiscovered(bool ok, const QString& publicIp, const Q
     consider443();
 }
 
+void RouterPortAllocator::onAddressChanged(const QString& address)
+{
+    if (m_Closing.load() || !enabled() || m_State != GatewayState::Ready || address == m_PublicIp)
+        return;
+    m_PublicIp = address;
+    Logger::info(
+        QStringLiteral("[UPNP] Router WAN address changed to %1; new streams use it").arg(address));
+    emit gatewayReady(address);
+    renewNow();
+}
+
 void RouterPortAllocator::consider443()
 {
     if (!m_Probe443 || !m_Worker || m_State != GatewayState::Ready || m_Closing.load()) return;
@@ -725,8 +773,9 @@ void RouterPortAllocator::consider443()
     // The shared ports as they run (setStreamMux), not as the file now asks:
     // the box of the shared ports takes effect at the next start, router
     // included; the box of 443 at once.
-    now.wanted = ask && !mw::portidentity::devPorts() && static_cast<bool>(m_MuxHolds) &&
-                 m_Settings->iceTcpPassive() && m_Settings->iceTcp443();
+    now.wanted = ask && !mw::edition::lanOnly() && !mw::portidentity::devPorts() &&
+                 static_cast<bool>(m_MuxHolds) && m_Settings->iceTcpPassive() &&
+                 m_Settings->iceTcp443();
     if (m_PublicAddress) now.publicAddress = m_PublicAddress();
     // Where it would lead: the shared block port, once the router forwards it
     // in TCP. The worker fills in what only it can ask (the router's own
@@ -814,6 +863,11 @@ void RouterPortAllocator::deliver(quint64 token, const Claim& claim, const QStri
 
 void RouterPortAllocator::claimTunnelPort(QObject* context, Callback callback)
 {
+    if (mw::edition::lanOnly()) {
+        answerLater(Purpose::Tunnel, -1, context, std::move(callback), {},
+                    QStringLiteral("tunnel mappings are disabled in LAN-only mode"));
+        return;
+    }
     // A DEV identity walks its own block only (RouterPortPools.h), and forgets
     // what it remembers from before it had one.
     const bool dev = mw::portidentity::devPorts();
@@ -874,6 +928,7 @@ void RouterPortAllocator::claimMediaPort(int slot, uint16_t internalPort, QObjec
     RouterPortCore::Request request =
         RouterPortCore::mediaRequest(static_cast<bool>(m_MuxHolds), mw::portidentity::devPorts(),
                                      slot, internalPort, remembered, muxHoldsPort);
+    if (mw::edition::lanOnly()) request.tcp = false;
     if (!request.hasCandidate()) {
         answerLater(Purpose::Media, slot, context, std::move(callback), {},
                     QStringLiteral("its port is one every stream shares"));
@@ -921,7 +976,7 @@ void RouterPortAllocator::claimMuxPort(int which, uint16_t current,
     request.drop = std::move(drop);
     // Where no stream listens in TCP there is no TCP hole: it would lead to
     // whichever program binds the number next
-    request.tcp = request.tcp && m_Settings->iceTcpPassive();
+    request.tcp = request.tcp && m_Settings->iceTcpPassive() && !mw::edition::lanOnly();
     submit(std::move(request), context, std::move(callback));
 }
 

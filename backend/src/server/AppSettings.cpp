@@ -2345,6 +2345,31 @@ bool AppSettings::certAuthEnabled() const
 
 // ── Remote admin password ─────────────────────────────────────────────────────
 
+QString AppSettings::accessPasswordDigest() const
+{
+    return readAll().value("access_password").toString();
+}
+
+void AppSettings::setAccessPasswordDigest(const QString& digest)
+{
+    QJsonObject obj = readAll();
+    if (digest.isEmpty()) obj.remove("access_password");
+    else obj["access_password"] = digest;
+    writeAll(obj);
+}
+
+int AppSettings::accessDefaultDisplay() const
+{
+    return qMax(0, readAll().value("access_default_display").toInt(0));
+}
+
+void AppSettings::setAccessDefaultDisplay(int appId)
+{
+    QJsonObject obj = readAll();
+    obj["access_default_display"] = qMax(0, appId);
+    writeAll(obj);
+}
+
 QString AppSettings::adminPasswordDigest() const
 {
     QJsonObject obj = readAll();

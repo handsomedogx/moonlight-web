@@ -139,6 +139,16 @@ bool lanOnly()
     return lanOnlyFrom(value);
 }
 
+bool lanUpnp()
+{
+    return lanOnly() && lanOnlyFrom(qgetenv("MW_LAN_UPNP"));
+}
+
+bool routerMappingAllowed(bool upnpEnabled, bool internetAccessEnabled)
+{
+    return upnpEnabled && (lanOnly() ? lanUpnp() : internetAccessEnabled);
+}
+
 QString lanOnlyRefusal()
 {
     return QStringLiteral("This instance is LAN-only (MW_LAN_ONLY is set): Internet access "

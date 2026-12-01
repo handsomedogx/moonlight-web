@@ -79,6 +79,8 @@ const RIDE_OUT_LOSS = true;
 import {
     LAUNCH_LABEL,
     QUIT_TICKET_LABEL,
+    beginTemporaryIdentity,
+    clearTemporaryIdentity,
     loadOrCreateIdentity,
     quitProofFields,
     quitTicketFields,
@@ -1003,6 +1005,27 @@ export class BackendClient {
 
     // ── Auth API ───────────────────────────────────────────────────────────
 
+    /** A fixed password grants a temporary session bound to this tab's key. */
+    static async validateAccessPassword(password, machineName) {
+        beginTemporaryIdentity();
+        const identity = await loadOrCreateIdentity();
+        if (!identity?.publicKeyBase64) throw new Error('Browser identity unavailable');
+        const resp = await this.post('/api/auth/password', {
+            password,
+            machine_name: machineName,
+            public_key: identity.publicKeyBase64,
+        });
+        if (
+            !resp?.host_public_key ||
+            !(await rememberHostIdentity(resp.host_public_key, resp.host_id))
+        ) {
+            await this.logout();
+            throw new Error('Host identity verification failed');
+        }
+        this._hadSession = true;
+        return resp;
+    }
+
     /** @param {boolean} remember Keep the session across browser restarts (the
      *  default). False asks the server for a session-scoped cookie and a short
      *  server-side lifetime — for a machine the visitor does not own. */
@@ -1099,7 +1122,10 @@ export class BackendClient {
     /** End this browser's own session and clear its cookie. Works from anywhere
      *  (no localhost gate) — it is the visitor's way out of a public machine. */
     static async logout() {
-        return this.post('/api/auth/logout');
+        const resp = await this.post('/api/auth/logout');
+        await clearTemporaryIdentity();
+        this._hadSession = false;
+        return resp;
     }
     /**
      * Spend the host key (`#k=`, from the host machine's own entry points) for

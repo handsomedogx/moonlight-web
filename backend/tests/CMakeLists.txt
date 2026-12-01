@@ -132,6 +132,7 @@ add_executable(run_tests
     test_keyboard_layout.cpp
     test_native_capabilities_json.cpp
     test_edition.cpp
+    test_windows_elevation.cpp
     test_detached_process.cpp
     test_autostart_entry.cpp
     test_launch_env.cpp
@@ -163,6 +164,7 @@ add_executable(run_tests
     test_phone_pairing.cpp
     test_pair_request_routes.cpp
     test_auth_status_route.cpp
+    test_access_password.cpp
     test_host_key_route.cpp
     test_launch_gate.cpp
     test_pairing_chain.cpp
@@ -208,6 +210,7 @@ add_executable(run_tests
     # Which MoonlightWeb this is: the names, ports and version a DEV build
     # must answer to so it can sit beside a production install.
     ${_src}/src/common/Edition.cpp
+    ${_src}/src/common/WindowsElevation.cpp
     # What the tray says about who watches this screen (A137): held notices,
     # the red dot, the recent viewers. QtCore only, without the tray itself.
     ${_src}/src/ViewerNotices.cpp
@@ -249,6 +252,7 @@ add_executable(run_tests
     # What a browser may do here, asked before and after a PIN: the route, driven
     # the same way.
     ${_src}/src/server/routes/AuthStatusRoute.cpp
+    ${_src}/src/server/routes/AccessPasswordRoutes.cpp
     # The browser on the host machine spending the key of its owner's link: the
     # route, driven the same way.
     ${_src}/src/server/routes/HostKeyRoute.cpp

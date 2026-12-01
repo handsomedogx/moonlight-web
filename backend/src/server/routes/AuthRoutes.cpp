@@ -17,6 +17,7 @@
 
 #include "server/routes/AuthRoutes.h"
 #include "server/routes/AuthStatusRoute.h"
+#include "server/routes/AccessPasswordRoutes.h"
 
 #include "server/HttpServer.h"
 #include "server/RestRouter.h"
@@ -72,6 +73,8 @@ void bindKeyFromLoginBody(AuthManager& authManager, const QString& token, const 
 void registerAuthRoutes(HttpServer& server, AuthManager& authManager, GeoIpService& geoIpService,
                         AppSettings& settings)
 {
+    registerAccessPasswordRoutes(*server.router(), authManager, settings);
+
     // ── Auth routes ─────────────────────────────────────────────────────────
     // POST /api/auth/validate — validate PIN or certificate, create session, set cookie
     server.router()->post("/api/auth/validate", [&authManager, &geoIpService,

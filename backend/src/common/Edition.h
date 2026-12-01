@@ -102,8 +102,9 @@ QString iconAsset(const QString& file);
 // ── LAN-only (MW_LAN_ONLY) ───────────────────────────────────────────────────
 //
 // For a fork developing on its own LAN (CLAUDE-LAN-DEV-SETUP.md): the process
-// reaches none of the project's servers — no rendezvous line, no STUN, no UPnP
-// mapping, no update check, no census — and anything asking to turn Internet
+// reaches none of the project's servers — no rendezvous line, no STUN, no update
+// check, no census; router mappings require the explicit local exception below.
+// Anything asking to turn Internet
 // Access on is answered with lanOnlyRefusal() instead.
 
 /// 1 / true / yes / on (any case) turn it on; anything else leaves it off.
@@ -112,6 +113,13 @@ bool lanOnlyFrom(const QByteArray& value);
 /// MW_LAN_ONLY from the environment (.env included); when unset, the value a
 /// build configured with MW_LAN_ONLY in its environment embedded.
 bool lanOnly();
+
+/// Explicit LAN-only exception: local discovery and UDP media mappings only.
+/// Does not enable STUN, rendezvous, updates, tunnel ports or TCP mappings.
+bool lanUpnp();
+
+/// Keep local router mappings independent of Internet Access consent.
+bool routerMappingAllowed(bool upnpEnabled, bool internetAccessEnabled);
 
 /// The error every refused Internet Access request answers with.
 QString lanOnlyRefusal();

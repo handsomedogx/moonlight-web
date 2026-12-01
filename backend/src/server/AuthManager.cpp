@@ -208,6 +208,11 @@ void AuthManager::loadSessions()
         // What the file says it came from, if it says: a session kept before
         // the origin was recorded reads Unknown, and stays so (never guessed).
         info.origin = sessionOriginFromName(obj["origin"].toString());
+        // Password sessions are memory-only, even if a file was hand-edited.
+        if (info.origin == SessionOrigin::Password) {
+            skipped++;
+            continue;
+        }
         // A TV on plain HTTP: bound to an address it must still be able to
         // claim, and never anything more than a TV whatever the file says.
         info.lanHttp = obj["lan_http"].toBool(false);
@@ -700,6 +705,71 @@ bool AuthManager::passwordMatches(const QString& digest, const QString& password
     return constantTimeEquals(QString::fromLatin1(actual.toBase64()), parts[3]);
 }
 
+bool AuthManager::accessPasswordEnabled() const
+{
+    return m_settings && !m_settings->accessPasswordDigest().isEmpty();
+}
+
+bool AuthManager::setAccessPassword(const QString& password)
+{
+    if (!m_settings || password.size() < MIN_ACCESS_PASSWORD_LEN || password.size() > 256)
+        return false;
+    m_settings->setAccessPasswordDigest(encodePassword(password));
+    revokePasswordSessions();
+    return true;
+}
+
+void AuthManager::clearAccessPassword()
+{
+    if (!m_settings) return;
+    m_settings->setAccessPasswordDigest({});
+    revokePasswordSessions();
+}
+
+void AuthManager::revokePasswordSessions()
+{
+    QStringList ids;
+    for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it)
+        if (it->origin == SessionOrigin::Password) ids.append(it.key());
+    for (const QString& id : ids) destroySession(id);
+}
+
+bool AuthManager::isPasswordSession(const QString& token) const
+{
+    const auto it = m_sessions.constFind(hashToken(token));
+    return it != m_sessions.cend() && it->origin == SessionOrigin::Password &&
+           validateSession(token);
+}
+
+int AuthManager::accessPasswordRemaining(const QString& ip) const
+{
+    return qMin(bucketRemainingAttempts(QStringLiteral("access|") + rateLimitKey(ip)),
+                bucketRemainingAttempts(QStringLiteral("access|all")));
+}
+
+int AuthManager::accessPasswordLockout(const QString& ip) const
+{
+    return qMax(bucketLockout(QStringLiteral("access|") + rateLimitKey(ip)),
+                bucketLockout(QStringLiteral("access|all")));
+}
+
+AuthManager::ValidateResult AuthManager::validateAccessPassword(const QString& ip,
+                                                               const QString& password)
+{
+    cleanupExpired();
+    const QString bucket = QStringLiteral("access|") + rateLimitKey(ip);
+    const QString shared = QStringLiteral("access|all");
+    const int locked = qMax(bucketLockout(bucket), bucketLockout(shared));
+    if (locked > 0) return {RateLimited, 0, locked};
+    const bool matched = accessPasswordEnabled() && password.size() <= 256 &&
+                         passwordMatches(m_settings->accessPasswordDigest(), password);
+    auto result = recordAttempt(bucket, matched, ip, QStringLiteral("access password"));
+    const auto global = recordAttempt(shared, matched, ip, QStringLiteral("access password"));
+    result.remainingAttempts = qMin(result.remainingAttempts, global.remainingAttempts);
+    result.lockoutSeconds = qMax(result.lockoutSeconds, global.lockoutSeconds);
+    return result;
+}
+
 bool AuthManager::remoteAdminEnabled() const
 {
     return m_settings && m_settings->remoteAdminEnabled();
@@ -804,6 +874,10 @@ QString AuthManager::createSession(SessionOrigin origin, const QString& ip,
                                    const QString& machineName, bool isHost, bool ephemeral,
                                    bool viaTunnel)
 {
+    if (origin == SessionOrigin::Password) {
+        ephemeral = true;
+        isHost = false;
+    }
     // Clean IPv4-mapped IPv6 addresses before storing
     QString cleanIp = cleanClientAddress(ip);
     const QString token = newToken(cleanIp);

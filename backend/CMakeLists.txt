@@ -366,6 +366,7 @@ add_executable(mw-server
     src/server/StreamOwner.cpp
     src/server/routes/AuthRoutes.cpp
     src/server/routes/AuthStatusRoute.cpp
+    src/server/routes/AccessPasswordRoutes.cpp
     src/server/routes/HostKeyRoute.cpp
     src/server/routes/LaunchGate.cpp
     src/server/routes/PinProofRoutes.cpp
@@ -400,6 +401,7 @@ add_executable(mw-server
     src/common/LinuxCapabilities.cpp
     src/common/RendezvousId.cpp
     src/common/InheritedEnvironment.cpp
+    src/common/WindowsElevation.cpp
     # A stop by signal quits as the quit route does (Unix), and no worker starts after it.
     src/common/QuitSignals.cpp
     src/network/RendezvousClient.cpp
@@ -708,13 +710,21 @@ foreach(_mw_var MW_DOMAIN MW_PDNS_TOKEN)
     endif()
 endforeach()
 
-# MW_LAN_ONLY=1 in the configure environment bakes a LAN-only binary: no
-# rendezvous, no STUN, no UPnP, Internet Access refused (src/common/Edition.h).
-# For forks developing on their LAN — see CLAUDE-LAN-DEV-SETUP.md. A runtime
-# MW_LAN_ONLY (.env included) still wins.
+# This fork defaults to direct LAN/campus access, including when the binary is
+# copied away from the checkout. No introduction server, STUN, UPnP, update
+# check or census is needed for a manually configured router/reverse proxy.
+# Keep the existing environment override for builds that explicitly opt into
+# a self-hosted introduction server. Runtime MW_LAN_ONLY (.env included) wins.
+option(MW_DEFAULT_LAN_ONLY "Default to direct LAN/campus access without project services" ON)
 if(DEFINED ENV{MW_LAN_ONLY} AND NOT "$ENV{MW_LAN_ONLY}" STREQUAL "")
     target_compile_definitions(mw-server PRIVATE MW_LAN_ONLY="$ENV{MW_LAN_ONLY}")
-    message(STATUS "MW_LAN_ONLY embedded at build time")
+    message(STATUS "MW_LAN_ONLY embedded from the configure environment")
+elseif(MW_DEFAULT_LAN_ONLY)
+    target_compile_definitions(mw-server PRIVATE MW_LAN_ONLY="1")
+    message(STATUS "Direct LAN/campus access is the default (MW_LAN_ONLY=1)")
+else()
+    target_compile_definitions(mw-server PRIVATE MW_LAN_ONLY="0")
+    message(STATUS "Direct-only default disabled; configure your own Internet services explicitly")
 endif()
 
 target_link_libraries(mw-server PRIVATE

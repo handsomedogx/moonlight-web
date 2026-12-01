@@ -1156,6 +1156,12 @@ public:
     /// Enable or disable certificate authentication.
     void setCertAuthEnabled(bool enabled);
 
+    // Fixed streaming access password; empty disables this login method.
+    QString accessPasswordDigest() const;
+    void setAccessPasswordDigest(const QString& digest);
+    int accessDefaultDisplay() const;
+    void setAccessDefaultDisplay(int appId);
+
     // ── Remote admin password ───────────────────────────────────────────────
     //
     // Admin access is normally granted by address: whoever browses from the

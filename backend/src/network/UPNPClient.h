@@ -31,7 +31,8 @@ struct IGDdatas;
 // Discovers the Internet Gateway Device on the LAN and manages the UDP and TCP
 // port mappings for WebRTC NAT traversal.
 //
-// Thread safety: all methods should be called from the Qt main thread only.
+// Thread safety: use each client only on its owning thread (the allocator
+// creates it on its worker thread). Static address enumeration is independent.
 class UPNPClient : public QObject
 {
     Q_OBJECT
@@ -41,7 +42,7 @@ public:
     ~UPNPClient() override;
 
     // Discover UPnP IGD gateway on the LAN.
-    // timeoutMs: max time (ms) to wait for M-SEARCH responses.
+    // timeoutMs: wait per interface/search for M-SEARCH responses (ms).
     // Returns true if a valid IGD was found and is connected.
     bool discover(int timeoutMs = 2000);
 

@@ -28,6 +28,7 @@
  *
  * All settings stored server-side. Unsaved changes are discarded on close.
  */
+import { accessDesktopChoices } from '../util/AccessDesktop.js';
 import { BackendClient } from '../api/BackendClient.js';
 import { Toast } from './Toast.js';
 import { t, getLanguage } from '../i18n/i18n.js';
@@ -74,6 +75,9 @@ export class AdminView {
         // so until one is set the door is advertised but opens for nobody.
         this._remoteAdminEnabled = true;
         this._adminPasswordSet = false;
+        this._accessPasswordEnabled = false;
+        this._accessDefaultDisplay = 0;
+        this._accessDisplays = [];
         // Whether the password is also accepted from the internet, through the
         // rendezvous. Off by default: the LAN's door does not turn into the
         // internet's unless the owner asks for exactly that.
@@ -232,6 +236,7 @@ export class AdminView {
             this.bindEvents();
             return;
         }
+        await this._loadAccessPassword();
         await this._loadState();
         await this._loadStreamingState();
         await this._loadHostApps();
@@ -1131,6 +1136,7 @@ export class AdminView {
                         : ''
                 }
 
+                ${this._renderAccessPassword()}
                 ${this._renderRemoteAdmin()}
 
                 <!-- Internet -->
@@ -1819,6 +1825,12 @@ export class AdminView {
                 this._saveShortTv({ lan_http_short_hours: Number(shortTvHours.value) }),
             );
         }
+        this.container
+            .querySelector('#btn-save-access-password')
+            ?.addEventListener('click', () => this._saveAccessPassword());
+        this.container
+            .querySelector('#btn-clear-access-password')
+            ?.addEventListener('click', () => this._saveAccessPassword(true));
         const setPassBtn = this.container.querySelector('#btn-set-admin-password');
         const passInput = this.container.querySelector('#admin-remote-password');
         if (setPassBtn && passInput) {
@@ -2760,6 +2772,97 @@ export class AdminView {
         if (box) box.checked = this._shortTvApproval;
         const sel = this.container.querySelector('#sel-short-tv-hours');
         if (sel) sel.value = String(this._shortTvHours);
+    }
+
+    async _loadAccessPassword() {
+        try {
+            const config = await BackendClient.get('/api/admin/access-password');
+            this._accessPasswordEnabled = config.access_password_enabled === true;
+            this._accessDefaultDisplay = config.access_default_display || 0;
+            const { displays } = await accessDesktopChoices();
+            this._accessDisplays = displays;
+        } catch (err) {
+            console.warn('[Admin] Failed to load access password settings:', err.message);
+        }
+    }
+
+    _renderAccessPassword() {
+        const options = this._accessDisplays
+            .map(
+                (app) =>
+                    `<option value="${app.id}" ${app.id === this._accessDefaultDisplay ? 'selected' : ''}>${this.esc(app.name)}</option>`,
+            )
+            .join('');
+        const missing =
+            this._accessDefaultDisplay > 0 &&
+            !this._accessDisplays.some((app) => app.id === this._accessDefaultDisplay);
+        return `<div class="settings-section" id="admin-access-password">
+            <h3 class="settings-section-title">${t('admin.accessPassword')}</h3>
+            <div class="settings-field">
+                <label class="settings-label" for="admin-access-password-input">${t('admin.accessPassword')}</label>
+                <input type="password" id="admin-access-password-input" class="settings-input" autocomplete="new-password"
+                       minlength="12" maxlength="256" placeholder="${this.esc(t(this._accessPasswordEnabled ? 'admin.accessPasswordChange' : 'admin.accessPasswordSet'))}" />
+            </div>
+            <div class="settings-field">
+                <label class="settings-label" for="admin-access-password-confirm">${t('admin.accessPasswordConfirm')}</label>
+                <input type="password" id="admin-access-password-confirm" class="settings-input" autocomplete="new-password" maxlength="256" />
+            </div>
+            <div class="settings-field">
+                <label class="settings-label" for="admin-access-display">${t('admin.accessDisplay')}</label>
+                <select id="admin-access-display" class="settings-select">
+                    <option value="0">${t('admin.accessDisplayPrimary')}</option>
+                    ${missing ? `<option value="${this._accessDefaultDisplay}" selected>${t('admin.accessDisplayMissing', { id: this._accessDefaultDisplay })}</option>` : ''}
+                    ${options}
+                </select>
+            </div>
+            <div class="settings-field">
+                <button type="button" class="btn btn-neutral" id="btn-save-access-password">${t('common.save')}</button>
+                ${this._accessPasswordEnabled ? `<button type="button" class="btn btn-secondary" id="btn-clear-access-password">${t('admin.accessPasswordRemove')}</button>` : ''}
+            </div>
+        </div>`;
+    }
+
+    async _saveAccessPassword(clear = false) {
+        if (this._accessSaving) return;
+        const input = this.container.querySelector('#admin-access-password-input');
+        const confirmation = this.container.querySelector('#admin-access-password-confirm');
+        const password = clear ? '' : input.value;
+        if (!clear && password && (password.length < 12 || password.length > 256)) {
+            Toast.warning(t('admin.accessPasswordLength'));
+            return;
+        }
+        if (!clear && password !== confirmation.value) {
+            Toast.warning(t('admin.accessPasswordMismatch'));
+            return;
+        }
+        if (!clear && !password && !this._accessPasswordEnabled) {
+            Toast.warning(t('admin.accessPasswordLength'));
+            return;
+        }
+        if (
+            (clear || (password && this._accessPasswordEnabled)) &&
+            !confirm(t('admin.accessPasswordRevoke'))
+        )
+            return;
+        const display = Number(this.container.querySelector('#admin-access-display').value);
+        this._accessSaving = true;
+        try {
+            const result = await BackendClient.post('/api/admin/access-password', {
+                ...(clear ? { clear: true } : password ? { password } : {}),
+                default_display: display,
+            });
+            this._accessPasswordEnabled = result.access_password_enabled;
+            this._accessDefaultDisplay = result.access_default_display;
+            input.value = '';
+            confirmation.value = '';
+            Toast.success(t('admin.accessPasswordSaved'));
+            this.render();
+            this.bindEvents();
+        } catch (err) {
+            Toast.error(t('admin.saveFailed', { message: err.message }));
+        } finally {
+            this._accessSaving = false;
+        }
     }
 
     _renderRemoteAdmin() {

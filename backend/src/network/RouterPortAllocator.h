@@ -67,8 +67,8 @@ class Probe;
  * are for the main thread, and results come back through callbacks on the
  * main thread, delivered only while the context object given is still alive.
  *
- * Nothing happens until ensureStarted(): a machine whose owner declined
- * Internet Access, or turned UPnP off, never touches the router.
+ * Mapping needs UPnP and either Internet Access or the explicit LAN-only
+ * MW_LAN_UPNP exception. Discovery may also be requested by the local probe.
  */
 class RouterPortAllocator : public QObject
 {
@@ -105,8 +105,8 @@ public:
     /// not cut (nothing can cut one), and is waited for there.
     void releaseBeforeExit(int budgetMs);
 
-    /// Whether the router may be touched at all: UPnP on, Internet Access on
-    /// (which a LAN-only edition never is). Read live, so the admin toggle
+    /// Whether mappings may be made: UPnP on, plus Internet Access or
+    /// MW_LAN_UPNP in LAN-only mode. Read live, so the admin toggle
     /// applies to the next claim without a restart.
     bool enabled() const;
 
@@ -119,7 +119,7 @@ public:
     /// operator's probe read it before any hole is asked for. The one
     /// discovery of the process — nothing else looks for the router. Asks
     /// again after a miss (a router that was off at start-up). Never on a
-    /// LAN-only edition.
+    /// LAN-only edition without MW_LAN_UPNP.
     void discover();
 
     GatewayState gatewayState() const { return m_State; }
@@ -254,6 +254,7 @@ private:
     void deliver(quint64 token, const Claim& claim, const QString& why);
     void onDiscovered(bool ok, const QString& publicIp, const QString& lanIp,
                       const QString& gateway);
+    void onAddressChanged(const QString& address);
     /// Spawn the worker thread and start a discovery on it.
     void startWorker();
     /// After a miss, look for the router again a little later, backing off

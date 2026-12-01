@@ -16,6 +16,8 @@
  */
 
 import { t } from '../i18n/i18n.js';
+import { Icons } from './icons.js';
+import { Toast } from './Toast.js';
 import { IS_MOBILE_OR_TABLET, IS_IOS, IS_STANDALONE } from '../util/BrowserDetect.js';
 
 /** @typedef {import('./StreamView.js').StreamView} StreamViewInstance */
@@ -32,6 +34,10 @@ const ORIENTATION_SYNC_DELAYS = [60, 160, 320, 600];
  * Each press in it starts the count again.
  */
 const FS_BAR_MS = 4000;
+
+// Keyboard Lock belongs to the document. A seamless successor takes ownership
+// before the old view retires, so the old teardown must not unlock it again.
+let keyboardLockOwner = null;
 
 /**
  * Whether this device can be held in landscape by the page itself.
@@ -78,6 +84,106 @@ export function lockLandscape() {
  * instance), copied onto StreamView.prototype at the bottom of StreamView.js.
  */
 export class StreamViewFullscreen {
+    /** @this {StreamViewInstance} */
+    _mountFullscreenExitButton() {
+        const area = this._rootEl?.querySelector('.stream-canvas-area');
+        if (!area || area.querySelector('.stream-fs-exit')) return;
+        const controls = document.createElement('div');
+        controls.className = 'stream-fs-controls';
+        controls.setAttribute('role', 'group');
+        controls.setAttribute('aria-label', t('stream.fullscreenControls'));
+        // These gestures belong to the controls, never to the remote desktop.
+        for (const type of [
+            'pointerdown',
+            'pointerup',
+            'mousedown',
+            'mouseup',
+            'touchstart',
+            'touchmove',
+            'touchend',
+            'touchcancel',
+            'click',
+            'dblclick',
+            'contextmenu',
+            'wheel',
+        ]) {
+            controls.addEventListener(type, (event) => event.stopPropagation());
+        }
+        const status = document.createElement('span');
+        status.className = 'stream-keyboard-status';
+        status.tabIndex = 0;
+        status.setAttribute('role', 'img');
+        status.innerHTML = Icons.keyboard;
+        controls.appendChild(status);
+        this._keyboardStatusEl = status;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'stream-fs-exit';
+        button.innerHTML = Icons.exitFullscreen;
+        button.title = t('stream.exitFullscreen');
+        button.setAttribute('aria-label', t('stream.exitFullscreen'));
+        button.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._exitGamingMode();
+            button.blur();
+        });
+        controls.appendChild(button);
+        area.appendChild(controls);
+        this._fullscreenControlsEl = controls;
+        this._updateKeyboardLockStatus();
+    }
+
+    /** The fullscreen gamepad control shares a layout with Exit on every device.
+     * @this {StreamViewInstance} */
+    _syncFullscreenControls() {
+        const group = this._fullscreenControlsEl;
+        if (!group) return;
+        const available = this._touchPadAvailable?.() === true;
+        const offered = available || !!this._padBtn;
+        let button = group.querySelector('.stream-fs-gamepad');
+        if (!button && offered) {
+            button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'stream-fs-gamepad';
+            button.innerHTML = Icons.gamepad;
+            button.title = t('stream.gamepadButton');
+            button.setAttribute('aria-label', t('stream.gamepadButton'));
+            button.addEventListener('pointerdown', (event) => {
+                if (!this._touchPadAvailable?.()) event.stopImmediatePropagation();
+            });
+            button.addEventListener('click', (event) => {
+                if (this._touchPadAvailable?.()) return;
+                event.stopImmediatePropagation();
+                this._padBtn?.click();
+            });
+            this._wireTouchPadToggle(button);
+            group.insertBefore(button, group.querySelector('.stream-fs-exit'));
+        }
+        if (button) {
+            button.hidden = !offered;
+            const on = available && this._touchPadShown === true;
+            button.setAttribute('aria-pressed', String(on));
+        }
+    }
+
+    /** @this {StreamViewInstance} */
+    _updateKeyboardLockStatus() {
+        const el = this._keyboardStatusEl;
+        if (!el) return;
+        const state = this._keyboardLockState || 'idle';
+        const key = {
+            locked: 'keyboardCaptured',
+            pending: 'keyboardCapturePending',
+            denied: 'keyboardCaptureDenied',
+            unavailable: 'keyboardCaptureUnavailable',
+            idle: 'keyboardCaptureIdle',
+        }[state];
+        const label = t('stream.' + key);
+        el.dataset.state = state;
+        el.title = label;
+        el.setAttribute('aria-label', label);
+    }
+
     /** @this {StreamViewInstance} */
     _initMobileFullscreen() {
         // Mobile or tablet only (excludes touchscreen laptops via User-Agent detection)
@@ -386,8 +492,7 @@ export class StreamViewFullscreen {
     /**
      * Enter CSS-based "fake" fullscreen when the Fullscreen API is unavailable
      * (iOS Safari canvas mode). Hides the header and stretches the canvas to
-     * cover the viewport. No exit button: desktop uses the keyboard combo and
-     * mobile auto-exits when rotating back to portrait.
+     * cover the viewport. The fullscreen controls provide an explicit exit.
      * @this {StreamViewInstance}
      */
     _enterCssFallbackFullscreen() {
@@ -452,7 +557,7 @@ export class StreamViewFullscreen {
             e.stopPropagation();
             this._showFsBar();
         });
-        area.appendChild(handle);
+        (this._fullscreenControlsEl || area).prepend(handle);
         this._fsHandleEl = handle;
     }
 
@@ -537,31 +642,88 @@ export class StreamViewFullscreen {
     }
 
     /**
-     * Sync the Escape Keyboard Lock with the current fullscreen state.
-     * In fullscreen, lock Escape so it reaches the host (instead of exiting);
-     * out of fullscreen, release it. Chrome/Edge only — no-op elsewhere.
+     * Capture system keys in fullscreen for both desktop and gaming modes.
+     * Keyboard Lock needs native fullscreen and browser permission to take
+     * effect; unsupported browsers keep their normal keyboard behavior.
      * @this {StreamViewInstance}
      */
     _syncKeyboardLock() {
+        if (this._standby || this._quitting) return;
         const kb = navigator.keyboard;
-        if (!kb || typeof kb.lock !== 'function') return;
-        if (this._gamingMode && this._mouseFocused) {
-            // Mouse gaming mode with the mouse captured: grab EVERY system key
-            // (Meta/Windows, Alt+Tab, Escape…) so they reach the host. Only the
-            // exit combo stays client-side. Effective in fullscreen (browser
-            // limitation); a no-op call otherwise. lock() with no args = all keys.
-            kb.lock().catch(() => {});
-            this._keyboardLocked = true;
-        } else if (document.fullscreenElement) {
-            // Plain fullscreen (no gaming mode): only keep Escape inside the host.
-            kb.lock(['Escape']).catch(() => {});
-            this._keyboardLocked = true;
-        } else if (this._keyboardLocked) {
-            try {
-                kb.unlock();
-            } catch (e) {}
-            this._keyboardLocked = false;
+        const native = !!document.fullscreenElement;
+        const wanted = native || (this._gamingMode && this._mouseFocused);
+        if (!wanted || !kb || typeof kb.lock !== 'function') {
+            this._releaseKeyboardLock();
+            this._keyboardLockState = kb?.lock ? 'idle' : 'unavailable';
+            this._updateKeyboardLockStatus();
+            if (native && !kb?.lock) this._keyboardCaptureNotice();
+            return;
         }
+        // A pending permission prompt and an accepted registration are reused.
+        if (
+            this._keyboardLockNative === native &&
+            (this._keyboardLockRequest || this._keyboardLockRegistered)
+        )
+            return;
+        this._releaseKeyboardLock();
+        if (keyboardLockOwner && keyboardLockOwner !== this)
+            keyboardLockOwner._releaseKeyboardLock();
+        keyboardLockOwner = this;
+        const request = {};
+        this._keyboardLockRequest = request;
+        this._keyboardLockNative = native;
+        this._keyboardLockState = native ? 'pending' : 'idle';
+        this._updateKeyboardLockStatus();
+        const failed = () => {
+            if (this._keyboardLockRequest !== request) return;
+            this._keyboardLockRequest = null;
+            this._keyboardLocked = false;
+            this._keyboardLockRegistered = false;
+            this._keyboardLockState = 'denied';
+            this._updateKeyboardLockStatus();
+            if (native && document.fullscreenElement) this._keyboardCaptureNotice();
+        };
+        try {
+            // Keep the browser call synchronous with the fullscreen gesture.
+            Promise.resolve(kb.lock()).then(() => {
+                if (this._keyboardLockRequest !== request) return;
+                this._keyboardLockRequest = null;
+                this._keyboardLockRegistered = true;
+                this._keyboardLocked = native && !!document.fullscreenElement;
+                this._keyboardLockState = this._keyboardLocked ? 'locked' : 'idle';
+                this._updateKeyboardLockStatus();
+            }, failed);
+        } catch {
+            failed();
+        }
+    }
+
+    /** @this {StreamViewInstance} */
+    _keyboardCaptureNotice() {
+        if (IS_MOBILE_OR_TABLET || this._keyboardLockNoticeShown) return;
+        this._keyboardLockNoticeShown = true;
+        Toast.warning(t('stream.keyboardCaptureNotice'));
+    }
+
+    /** Cancel pending requests too: a late grant must never restore stale UI.
+     * @this {StreamViewInstance} */
+    _releaseKeyboardLock() {
+        if (
+            (!keyboardLockOwner || keyboardLockOwner === this) &&
+            (this._keyboardLocked || this._keyboardLockRequest || this._keyboardLockRegistered)
+        ) {
+            try {
+                navigator.keyboard?.unlock();
+            } catch {
+                /* Browser already released it. */
+            }
+        }
+        if (keyboardLockOwner === this) keyboardLockOwner = null;
+        this._keyboardLockRequest = null;
+        this._keyboardLockRegistered = false;
+        this._keyboardLocked = false;
+        this._keyboardLockState = 'idle';
+        this._updateKeyboardLockStatus();
     }
 
     /**
@@ -574,13 +736,7 @@ export class StreamViewFullscreen {
         if (document.pointerLockElement === this.inputEl) {
             document.exitPointerLock();
         }
-        const kb = navigator.keyboard;
-        if (this._keyboardLocked && kb && typeof kb.unlock === 'function') {
-            try {
-                kb.unlock();
-            } catch (e) {}
-            this._keyboardLocked = false;
-        }
+        this._releaseKeyboardLock();
         if (document.fullscreenElement) {
             document.exitFullscreen().catch(() => {});
         } else if (this._cssFullscreen) {

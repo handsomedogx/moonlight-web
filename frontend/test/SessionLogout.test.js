@@ -33,6 +33,7 @@ vi.mock('../js/i18n/i18n.js', () => ({
 import { LoginView } from '../js/ui/LoginView.js';
 import { SettingsView } from '../js/ui/SettingsView.js';
 import { BackendClient } from '../js/api/BackendClient.js';
+import { Toast } from '../js/ui/Toast.js';
 
 describe('LoginView "remember me"', () => {
     let view;
@@ -216,7 +217,7 @@ describe('SettingsView log out', () => {
         expect(replace).toHaveBeenCalledWith('/');
     });
 
-    it('reloads even when the logout call fails, so a stale cookie cannot strand the user', async () => {
+    it('reports a failed logout and lets the user retry', async () => {
         build(true);
         vi.stubGlobal(
             'confirm',
@@ -224,6 +225,8 @@ describe('SettingsView log out', () => {
         );
         BackendClient.logout.mockRejectedValueOnce(new Error('gone'));
         await view._logout(container.querySelector('#btn-settings-logout'));
-        expect(replace).toHaveBeenCalledWith('/');
+        expect(replace).not.toHaveBeenCalled();
+        expect(Toast.error).toHaveBeenCalledWith('gone');
+        expect(container.querySelector('#btn-settings-logout').disabled).toBe(false);
     });
 });

@@ -208,7 +208,12 @@ body.streaming-active::after {
 
 /* Same style as the "Back to Hosts" button (.btn-secondary): dark surface with
    a cyan neon inset edge. Inherits the cyber .btn gabarit (notch, uppercase). */
-.stream-quit-btn {
+.stream-quit-btn,
+.stream-stats-btn,
+.stream-quality-btn {
+    box-sizing: border-box;
+    flex-shrink: 0;
+    height: 30px;
     padding: 7px 18px;
     font-size: 12.5px;
     background: var(--surface-3);
@@ -223,15 +228,28 @@ body.streaming-active::after {
         transform 0.08s;
 }
 
-.stream-quit-btn:hover {
+.stream-quit-btn:hover,
+.stream-stats-btn:hover,
+.stream-quality-btn:hover {
     background: var(--surface-4);
     color: var(--neon-cyan);
     box-shadow: var(--edge-cyan);
     filter: var(--glow-cyan);
 }
 
-.stream-quit-btn:active {
+.stream-quit-btn:active,
+.stream-stats-btn:active,
+.stream-quality-btn:active {
     transform: translateY(1px);
+}
+
+.stream-stats-btn {
+    margin-right: 12px;
+}
+
+.stream-stats-btn[aria-pressed='true'] {
+    background: var(--kbd-on);
+    color: var(--kbd-on-edge);
 }
 
 .stream-canvas-area {
@@ -1829,6 +1847,8 @@ body.streaming-active::after {
 }
 .stream-quit-btn,
 .stream-console-btn,
+.stream-stats-btn,
+.stream-quality-btn,
 .stream-support-btn {
     position: relative;
     z-index: 300;
@@ -2518,4 +2538,226 @@ body.streaming-active::after {
     width: 100%;
     padding: 14px 18px;
     font-size: 1rem;
+}
+
+/* Shared fullscreen controls: layout, safe areas and hit targets stay together. */
+.stream-fs-controls {
+    display: none;
+    position: absolute;
+    top: max(6px, env(safe-area-inset-top));
+    left: max(6px, env(safe-area-inset-left));
+    right: max(6px, env(safe-area-inset-right));
+    z-index: 202;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    pointer-events: none;
+}
+:is(:fullscreen, :-webkit-full-screen, .stream-css-fs) .stream-fs-controls {
+    display: flex;
+}
+.stream-fs-controls > :is(button, .stream-keyboard-status) {
+    position: relative;
+    top: auto;
+    left: auto;
+    transform: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 36px;
+    width: 36px;
+    height: 32px;
+    box-sizing: border-box;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.4);
+    color: rgba(255, 255, 255, 0.8);
+    font-size: 17px;
+    pointer-events: auto;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+.stream-fs-controls > .stream-keyboard-status {
+    cursor: help;
+}
+.stream-keyboard-status[data-state='locked'] {
+    color: #7ee2b8;
+}
+.stream-keyboard-status:is([data-state='denied'], [data-state='unavailable']) {
+    color: #f0c040;
+}
+.stream-fs-controls > [hidden] {
+    display: none;
+}
+.stream-fs-controls .stream-fs-handle {
+    display: none;
+}
+.stream-css-fs:not(.stream-fs-bar) .stream-fs-controls .stream-fs-handle {
+    display: inline-flex;
+}
+.stream-input-gate:not([hidden]) ~ .stream-fs-controls :is(.stream-fs-handle, .stream-fs-gamepad) {
+    display: none;
+}
+.stream-canvas-area:has(.stream-fs-controls) > .touch-pad-handle:not(.is-with-pad) {
+    display: none;
+}
+.stream-fs-controls > :focus-visible {
+    outline: 2px solid #79c0ff;
+    outline-offset: 2px;
+}
+@media (hover: hover) {
+    .stream-fs-controls > button:hover {
+        background: rgba(0, 0, 0, 0.7);
+        color: #fff;
+    }
+}
+@media (any-pointer: coarse) {
+    .stream-fs-controls > :is(button, .stream-keyboard-status) {
+        flex-basis: 44px;
+        width: 44px;
+        height: 44px;
+    }
+}
+
+/* Stable statistics rows, with detail controls outside the draggable surface. */
+.stats-row[hidden] {
+    display: none;
+}
+.stats-body {
+    max-height: 65vh;
+    overflow: auto;
+    scrollbar-width: none;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+}
+.stats-body::-webkit-scrollbar {
+    display: none;
+}
+
+.stream-quality-btn {
+    margin-right: 8px;
+}
+.stream-quality-btn > .icon {
+    display: none;
+}
+.stream-quality-overlay {
+    z-index: 10020;
+    cursor: default;
+    touch-action: auto;
+}
+.stream-quality-panel {
+    width: min(360px, 100%);
+    border-radius: 12px;
+    touch-action: pan-y;
+}
+.stream-quality-panel fieldset {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+.stream-quality-panel label {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+    font-size: 13px;
+    color: var(--text-2);
+}
+.stream-quality-panel :is(select, input) {
+    width: 100%;
+    min-height: 38px;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border: 1px solid var(--border-1);
+    border-radius: 6px;
+    background: var(--surface-0);
+    color: var(--text-1);
+    font: inherit;
+    touch-action: manipulation;
+}
+.stream-quality-panel :focus-visible {
+    outline: 2px solid var(--neon-cyan);
+    outline-offset: 2px;
+}
+.stream-quality-custom {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+.stream-quality-panel [hidden] {
+    display: none;
+}
+.stream-quality-error {
+    color: var(--error);
+    font-size: 12px;
+    margin: 12px 0 0;
+}
+@media (max-width: 560px) {
+    .stream-quality-btn {
+        padding-inline: 10px;
+        margin-right: 4px;
+    }
+    .stream-quality-btn > .icon {
+        display: inline-block;
+    }
+    .stream-quality-label {
+        display: none;
+    }
+}
+@media (any-pointer: coarse) {
+    .stream-quality-panel :is(select, input, button) {
+        min-height: 44px;
+    }
+}
+.stats-detail-row .stats-value {
+    color: rgba(240, 192, 64, 0.75);
+}
+.stats-row[data-stat='latency'] {
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    padding-top: 4px;
+}
+.stats-row[data-stat='pipeline'] {
+    white-space: normal;
+    max-width: 360px;
+}
+.stats-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 7px;
+}
+.stats-actions button {
+    padding: 5px 7px;
+    min-height: 28px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.06);
+    color: rgba(255, 255, 255, 0.8);
+    font: inherit;
+    font-size: 10.5px;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+.stats-actions button:hover {
+    background: rgba(255, 255, 255, 0.12);
+}
+.stats-actions button:focus-visible {
+    outline: 2px solid #79c0ff;
+    outline-offset: 2px;
+}
+.stats-copy-field {
+    position: fixed;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+}
+@media (any-pointer: coarse) {
+    .stats-actions button {
+        min-height: 44px;
+    }
 }

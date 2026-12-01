@@ -69,8 +69,10 @@ import {
 // Then, before any module prints: the page's console for the client log in
 // debug mode (util/ClientLog.js).
 import { keepClientLogOff, refreshClientLog } from './util/ClientLog.js';
+import { accessDesktopChoices, selectAccessDesktop } from './util/AccessDesktop.js';
 import { HostListView } from './ui/HostListView.js';
 import { StreamView } from './ui/StreamView.js';
+import { performanceStatsEnabled, storedStatsVisibility } from './ui/StreamStatsToggle.js';
 import { lockLandscape } from './ui/StreamViewFullscreen.js';
 import { SettingsView, isDebugBuild, launchEnhancerAlgo } from './ui/SettingsView.js';
 import { AdminView } from './ui/AdminView.js';
@@ -87,6 +89,7 @@ import { TvSignInView } from './ui/TvSignInView.js';
 import { qrDrawer } from './ui/qrSvg.js';
 import { lanHttpStatus } from './api/LanHttpApi.js';
 import { touchPadSettings } from './stream/TouchPadState.js';
+import { liveQualityActions } from './stream/LiveQuality.js';
 import { BackendClient, isLaunchKeyRefusal } from './api/BackendClient.js';
 import { Toast } from './ui/Toast.js';
 import { showAppLinkShortcut, closeAppLinkShortcut } from './ui/AppLinkShortcut.js';
@@ -341,6 +344,8 @@ const CERTIFICATE_CHANGED = 'certificate_changed';
 const isCertificateChanged = (err) => err?.responseBody?.code === CERTIFICATE_CHANGED;
 
 export const MoonlightApp = {
+    ...liveQualityActions,
+    _manualQuality: null,
     // ── View instances persisted across overlays ─────────────────────────────
     state: 'loading',
     hostListView: null,
@@ -1210,6 +1215,11 @@ export const MoonlightApp = {
         // served once, by pressing that app's card.
         const appLink = pendingAppLink();
         if (appLink) this._serveAppLink(appLink);
+        else if (Number.isInteger(this._passwordAutoConnect)) {
+            const display = this._passwordAutoConnect;
+            delete this._passwordAutoConnect;
+            this._connectPasswordDesktop(display);
+        }
 
         // Tell the user how OTHER PCs reach this server (host machine), and —
         // on every machine — what is missing or better than the address they
@@ -1224,10 +1234,23 @@ export const MoonlightApp = {
         }
     },
 
-    /**
-     * Requirement: opened over http:// → hide the hosts and show a button that
-     * reopens the app on the secure HTTPS origin (needed for streaming).
-     */
+    /** A successful password login opens the configured desktop once. */
+    async _connectPasswordDesktop(display) {
+        try {
+            const { host, displays } = await accessDesktopChoices();
+            const app = selectAccessDesktop(displays, display);
+            if (!host || !app) {
+                Toast.warning(t('login.desktopUnavailable'));
+                return;
+            }
+            if (this.state !== 'host_list' || this._nav?.overlay) return;
+            await this.launchApp(host, app);
+        } catch (err) {
+            Toast.error(t('login.desktopConnectFailed', { message: err.message }));
+        }
+    },
+
+    /** Reopen a plain HTTP visit on the HTTPS origin required for streaming. */
     async _renderInsecureGate(main) {
         main.innerHTML = `
             <div class="insecure-gate" id="view-hosts">
@@ -2231,7 +2254,7 @@ export const MoonlightApp = {
             }
 
             // Not authenticated and not localhost — show login
-            const onSignedIn = async () => {
+            const onSignedIn = async (loginResult) => {
                 // On successful login, re-initialize the app
                 console.log('[MW] Authentication successful, re-initializing...');
                 this.loginView = null;
@@ -2242,9 +2265,10 @@ export const MoonlightApp = {
                 // ready or not, a page reached through the tunnel reloads, once,
                 // before anything else is drawn. The wait is bounded: past it the
                 // page reloads anyway, and the signed-in start asks again.
-                const handoff = await this._offerHomeScreenHandoffWithin(
-                    HOME_SCREEN_HANDOFF_WAIT_MS,
-                );
+                const passwordLogin = Number.isInteger(loginResult?.auto_connect_display);
+                const handoff =
+                    !passwordLogin &&
+                    (await this._offerHomeScreenHandoffWithin(HOME_SCREEN_HANDOFF_WAIT_MS));
                 if (handoff && this._reloadOnceForHomeScreen()) return;
                 // The host offers its admin page to signed-in sessions only, so
                 // the answer read above, from before the login, never offers it.
@@ -2253,6 +2277,9 @@ export const MoonlightApp = {
                     this._readAccess(await BackendClient.getAuthStatus());
                 } catch (err) {
                     console.warn('[MW] Auth re-check after login failed:', err);
+                }
+                if (passwordLogin && !pendingAppLink()) {
+                    this._passwordAutoConnect = loginResult.auto_connect_display;
                 }
                 this._initNavButtons();
                 this._initRouter();
@@ -3084,6 +3111,7 @@ export const MoonlightApp = {
         // does where UDP failed toward this host on this kind of network and
         // another rung carried the stream (issue #48), until UDP is tried
         // again (util/UdpMemory.js). Never on the host's own network.
+        const udpProbe = await this._udpProbe;
         if (this._udpSkipped === undefined) {
             this._udpSkipped = this._viewerOnLan === true ? null : skipUdpFor(host && host.uuid);
             if (this._udpSkipped)
@@ -3093,8 +3121,7 @@ export const MoonlightApp = {
                         ' again after that or a day)',
                 );
         }
-        if ((await this._udpProbe) === false || this._udpSkipped)
-            streamingSettings.udp_blocked = true;
+        if (udpProbe === false || this._udpSkipped) streamingSettings.udp_blocked = true;
 
         // Aspect ratio → the backend derives the even width from this "W:H"
         // string. The goal is a frame the HOST fills edge to edge, since anything
@@ -4546,8 +4573,13 @@ export const MoonlightApp = {
         };
         sv.onHostDisplayFormat = (msg) => this._onHostDisplayFormat(msg);
         sv.onClientScreenChanged = (device) => this._onClientScreenChanged(device);
+        sv.getStreamQuality = () => this._getStreamQuality();
+        sv.onQualityChange = (choice) => this._applyStreamQuality(sv, choice);
         // onLive: the first picture on screen — the rung it came by works.
-        sv.onLive = () => this._noteRungCarried();
+        sv.onLive = () => {
+            this._noteRungCarried();
+            if (this.streamView === sv) this._finishStreamQuality(true);
+        };
         sv.autoCeilingIdle = () => !!(this._standbyView || this._relaunching);
         const ceiling = this._autoCeiling;
         sv.autoCeilingMeter = ceiling ? ceiling.meter(performance.now()) : null;
@@ -4565,10 +4597,8 @@ export const MoonlightApp = {
         const upnpEnabled = true;
         const internalTransport = result.transport || (result.signalingUrl ? 'webrtc' : 'wss');
         const transportMode = result.transport_mode || internalTransport;
-        // Respect the "show performance stats" setting, off unless ticked — as
-        // the settings page and the backend read it. A first stream to a new
-        // host has no value yet, and showed the card under an unticked box.
-        const showPerfStats = streamingSettings.show_performance_stats === true;
+        // Show diagnostics on a first visit; preserve an explicit browser opt-out.
+        const showPerfStats = storedStatsVisibility(performanceStatsEnabled(streamingSettings));
         // Touch/trackpad sensitivity (default 2.2)
         const touchSensitivity =
             typeof streamingSettings.touch_sensitivity === 'number'
@@ -4783,16 +4813,37 @@ export const MoonlightApp = {
      *
      * @returns {Promise<boolean|null>}
      */
-    _probeUdpCached() {
+    async _probeUdpCached() {
         const now = Date.now();
         const cached = this._udpProbeCache;
-        if (cached && now - cached.at < 60000) return Promise.resolve(cached.verdict);
-        return probeUdp(1500).then((verdict) => {
-            this._udpProbeCache = { at: Date.now(), verdict };
-            if (verdict === false)
-                console.log('[MW] UDP probe: no STUN answer in 1.5 s — UDP looks blocked here');
-            return verdict;
-        });
+        if (cached && now - cached.at < 60000) return cached.verdict;
+        let status;
+        try {
+            status = await BackendClient.getInternetStatus();
+        } catch (_e) {
+            // Without the host's policy, do not contact a fallback STUN service.
+            return null;
+        }
+        try {
+            // Retry old failures once when this origin gains local mappings.
+            // Later failures still use the usual per-host retry/backoff rules.
+            const key = 'mw_lan_upnp_seen';
+            if (status.lan_upnp_enabled === true) {
+                if (localStorage.getItem(key) !== '1') {
+                    localStorage.removeItem('mw_udp_failed');
+                    localStorage.setItem(key, '1');
+                }
+            } else {
+                localStorage.removeItem(key);
+            }
+        } catch (_e) {
+            /* storage can be unavailable in a private/sandboxed browser */
+        }
+        const verdict = status.lan_only === true ? null : await probeUdp(1500);
+        this._udpProbeCache = { at: Date.now(), verdict };
+        if (verdict === false)
+            console.log('[MW] UDP probe: no STUN answer in 1.5 s — UDP looks blocked here');
+        return verdict;
     },
 
     /**
@@ -4934,6 +4985,18 @@ export const MoonlightApp = {
         if (this.streamView && (this.streamView._manualQuitting || this.streamView._quitting)) {
             console.warn(`[MW] Transport failure ignored (stopping): ${reason}`);
             return;
+        }
+        if (this._manualQuality) {
+            if (
+                reason === CERTIFICATE_CHANGED ||
+                reason === 'reconnect_refused' ||
+                isBindRefusal(reason)
+            )
+                this._finishStreamQuality(false);
+            else {
+                this._failStreamQuality(true);
+                return;
+            }
         }
         if (this._climbInDoubt(this.streamView) && this._judgeFailedClimb(reason)) return;
 
@@ -5191,6 +5254,7 @@ export const MoonlightApp = {
      */
     async _abortStreamStartup() {
         if (this._startupAborted) return;
+        this._finishStreamQuality(false);
         console.warn('[MW] Stream startup aborted by the user');
         this._startupAborted = true;
         this._reconnectOf = null;
@@ -5325,6 +5389,7 @@ export const MoonlightApp = {
     /** Guarded body of _relaunchTransport. Returns a failure reason for the
      *  transport chain (null on success). */
     async _doRelaunchTransport(nextIndex, host, app) {
+        const manual = this._manualQuality;
         // A legacy relaunch takes over every slot — drop any in-flight standby.
         this._abortStandby('legacy relaunch');
         // The stream's worker crashed (_onLiveLinkLost): the same relaunch,
@@ -5409,7 +5474,7 @@ export const MoonlightApp = {
             // Stop pressed while this relaunch was in flight: _abortStreamStartup
             // had no view to quit through (the outgoing one is already gone), so
             // hand the freshly started session back here instead of mounting it.
-            if (this._startupAborted) {
+            if (this._startupAborted || (manual && this._manualQuality !== manual)) {
                 console.warn('[MW] Relaunch completed after an abort — quitting the new session');
                 if (result.status === 'streaming') {
                     try {
@@ -5536,11 +5601,12 @@ export const MoonlightApp = {
             this.streamView &&
             this.streamView._firstFrameRendered &&
             !this._standbyView;
-        if (canSeamless) this._seamlessRelaunch(relaunchIndex);
-        else this._relaunchTransport(relaunchIndex);
+        if (canSeamless) return this._seamlessRelaunch(relaunchIndex);
+        return this._relaunchTransport(relaunchIndex);
     },
 
     async _seamlessRelaunch(relaunchIndex) {
+        const manual = this._manualQuality;
         const host = this._lastStreamHost;
         const app = this._lastStreamApp;
         if (!host || !app) return this._relaunchTransport(relaunchIndex);
@@ -5566,12 +5632,25 @@ export const MoonlightApp = {
             result = await BackendClient.launchApp(host.uuid, app.id, settings);
         } catch (err) {
             this._standbyLaunching = false;
+            if (manual && this._manualQuality !== manual) return;
             if (isCertificateChanged(err)) return this._onTransportFailed(CERTIFICATE_CHANGED);
             if (isLaunchKeyRefusal(err)) return this._onTransportFailed(KEY_REFUSED);
+            if (manual) {
+                this._finishStreamQuality(false);
+                return;
+            }
             console.warn('[MW] Standby launch failed — legacy relaunch:', err);
             return this._relaunchTransport(relaunchIndex);
         }
         this._standbyLaunching = false;
+        if (manual && this._manualQuality !== manual) {
+            if (result.status === 'streaming')
+                await BackendClient.quitApp(host.uuid, {
+                    session_slot: standbySlot,
+                    client_uniqueid: standbyUid,
+                }).catch(() => {});
+            return;
+        }
         if (result.status === 'dual_unavailable') {
             // Capability probe answered: this host cannot host a second
             // concurrent session — remember it and use the legacy path.
@@ -5583,7 +5662,10 @@ export const MoonlightApp = {
             this._dualSupported = false;
             return this._relaunchTransport(relaunchIndex);
         }
-        if (result.status !== 'streaming') return this._relaunchTransport(relaunchIndex);
+        if (result.status !== 'streaming') {
+            if (manual) return this._finishStreamQuality(false);
+            return this._relaunchTransport(relaunchIndex);
+        }
         // The live stream may have died while the standby was launching.
         if (!this.streamView) return;
 
@@ -5631,6 +5713,7 @@ export const MoonlightApp = {
         // never stopped, and the next step takes the classic relaunch.
         if (this._climbBack) this._enhancementAutoForced = this._climbBack.autoForced;
         this._climbBack = null;
+        this._finishStreamQuality(false);
         if (crashed) {
             console.warn('[MW] The standby stream worker crashed — the host keeps two sessions');
             this._abortStandby(reason + ' (worker crashed)');
@@ -5712,6 +5795,7 @@ export const MoonlightApp = {
         sv.restoreViewState(viewState);
         this._armUpgradeTimer();
         this._adoptNativeFormat(result);
+        this._finishStreamQuality(true);
 
         // Retire the old view quietly: its slot-scoped /quit only touches its
         // own leg, and `retire` preserves the display state (fullscreen) for
@@ -5777,6 +5861,7 @@ export const MoonlightApp = {
      */
     _onStreamCongested() {
         if (this._nav.overlay !== 'streaming') return;
+        if (this._manualQuality) return;
         // A seamless transition is already in flight — let it finish first.
         if (this._standbyView) return;
         // The native host runs its own rate governor, fed twice a second by
@@ -5936,6 +6021,7 @@ export const MoonlightApp = {
      */
     _maybeUpgradeQuality() {
         if (this._nav.overlay !== 'streaming') return;
+        if (this._manualQuality) return;
         // A seamless transition is already in flight — let it finish first.
         if (this._standbyView) return;
         // Sharing pins the stream: see _qualityRelaunch.
@@ -6127,6 +6213,7 @@ export const MoonlightApp = {
     },
 
     _onStreamingQuit() {
+        this._finishStreamQuality(false);
         // A stream that lasted counts toward the coffee thank-you — read before
         // anything below drops the view. A codec fallback is not an end: the
         // relaunch carries the same stream on.

@@ -69,6 +69,7 @@ export class LoginView {
         this._hostName = '';
         this._certAuthAvailable = false; // Server has cert auth enabled
         this._certMode = false; // User chose cert upload mode
+        this._passwordMode = false;
         this._selectedFileName = '';
         this._localUrl = ''; // https://localhost[:port] — the host machine's way back in
         // The other machines this browser has already been to (see _renderServerField).
@@ -112,7 +113,8 @@ export class LoginView {
                 return;
             }
             this._loading = false;
-            this._certAuthAvailable = status.cert_auth_enabled || false;
+            this._passwordMode = status.access_password_enabled === true;
+            this._certAuthAvailable = !this._passwordMode && (status.cert_auth_enabled || false);
             const hostName = status.display_name;
             this._hostName = typeof hostName === 'string' ? hostName.trim() : '';
             this._remaining = status.remaining !== undefined ? status.remaining : 3;
@@ -244,9 +246,11 @@ export class LoginView {
                                 <p>${t('login.connecting')}</p>
                             </div>
                         `
-                                : this._certMode
-                                  ? this._renderCertForm()
-                                  : this._renderPinForm()
+                                : this._passwordMode
+                                  ? this._renderPasswordForm()
+                                  : this._certMode
+                                    ? this._renderCertForm()
+                                    : this._renderPinForm()
                         }
                     </div>
 
@@ -267,7 +271,7 @@ export class LoginView {
                     }
 
                     ${
-                        !this._loading && !this._certMode
+                        !this._loading && !this._certMode && !this._passwordMode
                             ? `
                         <p class="login-hint">${t('login.pinHint')}</p>
                     `
@@ -299,6 +303,57 @@ export class LoginView {
         if (this._loading || !this._hostName) return '';
         const line = this.esc(t('login.serverName', { name: this._hostName }));
         return `<p class="login-subtitle" id="login-host-name">${line}</p>`;
+    }
+
+    _renderPasswordForm() {
+        return `
+            <form class="login-form" id="login-password-form">
+                <div class="login-field">
+                    <label class="login-label" for="login-password-input">${t('login.accessPassword')}</label>
+                    <input type="password" id="login-password-input" class="login-input"
+                           autocomplete="off" maxlength="256" required
+                           ${this._lockoutRemaining > 0 ? 'disabled' : ''} />
+                </div>
+                <p id="login-error" class="login-error" role="alert">${this.esc(this._error)}</p>
+                <p id="login-remaining" class="login-remaining">${this._showRemaining() ? this.esc(t('login.attemptsRemaining', { count: this._remaining })) : ''}</p>
+                <div id="login-lockout" class="login-lockout" ${this._lockoutRemaining > 0 ? '' : 'style="display:none"'}>
+                    ${t('login.lockout', { seconds: `<span id="login-lockout-countdown">${this._lockoutRemaining}</span>` })}
+                </div>
+                <button type="submit" id="btn-login-unlock" class="btn btn-neutral login-submit" disabled>
+                    ${this._submitting ? t('common.verifying') : t('login.connectDesktop')}
+                </button>
+            </form>`;
+    }
+
+    _bindPasswordEvents() {
+        const form = this.container.querySelector('#login-password-form');
+        const input = this.container.querySelector('#login-password-input');
+        const btn = this.container.querySelector('#btn-login-unlock');
+        if (!form || !input || !btn) return;
+        input.addEventListener('input', () => {
+            btn.disabled = !input.value || this._submitting || this._lockoutRemaining > 0;
+        });
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            if (this._submitting || this._lockoutRemaining > 0 || !input.value) return;
+            this._submitting = true;
+            btn.disabled = true;
+            btn.textContent = t('common.verifying');
+            input.disabled = true;
+            try {
+                const result = await BackendClient.validateAccessPassword(
+                    input.value,
+                    LoginView.suggestedMachineName(),
+                );
+                input.value = '';
+                this._releaseServerField();
+                this._stopLockoutTimer();
+                this.onAuthenticated(result);
+            } catch (err) {
+                this._handlePinError(err, input, btn);
+                this._focusInput();
+            }
+        });
     }
 
     _renderPinForm() {
@@ -500,7 +555,9 @@ export class LoginView {
         const formArea = this.container.querySelector('#login-form-area');
         if (!formArea) return;
 
-        if (this._certMode) {
+        if (this._passwordMode) {
+            this._bindPasswordEvents();
+        } else if (this._certMode) {
             this._bindCertEvents();
         } else {
             this._bindPinEvents();
@@ -886,7 +943,7 @@ export class LoginView {
         input.value = '';
         input.focus();
 
-        let errorMsg = t('login.invalidPin');
+        let errorMsg = t(this._passwordMode ? 'login.invalidPassword' : 'login.invalidPin');
         const statusCode = err.statusCode || 0;
         const body = err.responseBody || {};
 
@@ -896,7 +953,7 @@ export class LoginView {
                 this._startLockoutTimer(body.lockout_seconds);
             }
         } else if (statusCode === 401) {
-            errorMsg = t('login.invalidPin');
+            errorMsg = t(this._passwordMode ? 'login.invalidPassword' : 'login.invalidPin');
             this._wrongPinHere = true;
             if (body.lockout_seconds > 0) {
                 this._startLockoutTimer(body.lockout_seconds);
@@ -968,7 +1025,9 @@ export class LoginView {
     _updateLockoutDisplay() {
         const lockout = this.container.querySelector('#login-lockout');
         const countdown = this.container.querySelector('#login-lockout-countdown');
-        const input = this.container.querySelector('#login-pin-input');
+        const input = this.container.querySelector(
+            this._passwordMode ? '#login-password-input' : '#login-pin-input',
+        );
         const btn = this.container.querySelector('#btn-login-unlock');
 
         if (lockout) lockout.style.display = '';
@@ -984,7 +1043,9 @@ export class LoginView {
                 setTimeout(() => input.focus(), 100);
             }
         } else {
-            const input = this.container.querySelector('#login-pin-input');
+            const input = this.container.querySelector(
+                this._passwordMode ? '#login-password-input' : '#login-pin-input',
+            );
             if (input && !input.disabled) {
                 setTimeout(() => input.focus(), 100);
             }

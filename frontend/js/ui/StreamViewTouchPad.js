@@ -357,6 +357,7 @@ export class StreamViewTouchPad {
      */
     _syncTouchPad() {
         const available = this._touchPadAvailable();
+        this._syncFullscreenControls?.();
         const gm = this._gamepadManager;
         const plugged = !!gm && gm.hasVirtual();
         const on = available && plugged && this._touchPadShown === true;
