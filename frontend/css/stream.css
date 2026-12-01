@@ -2561,6 +2561,7 @@ body.streaming-active::after {
     right: max(6px, env(safe-area-inset-right));
     z-index: 202;
     align-items: center;
+    flex-direction: column;
     justify-content: center;
     gap: 6px;
     pointer-events: none;
@@ -2568,7 +2569,19 @@ body.streaming-active::after {
 :is(:fullscreen, :-webkit-full-screen, .stream-css-fs) .stream-fs-controls {
     display: flex;
 }
-.stream-fs-controls > :is(button, .stream-keyboard-status) {
+.stream-fs-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+}
+.stream-fs-actions[hidden] {
+    display: none;
+}
+.stream-fs-controls :is(button, .stream-keyboard-status) {
     position: relative;
     top: auto;
     left: auto;
@@ -2590,7 +2603,7 @@ body.streaming-active::after {
     cursor: pointer;
     touch-action: manipulation;
 }
-.stream-fs-controls > .stream-keyboard-status {
+.stream-fs-controls .stream-keyboard-status {
     cursor: help;
 }
 .stream-keyboard-status[data-state='locked'] {
@@ -2599,10 +2612,13 @@ body.streaming-active::after {
 .stream-keyboard-status:is([data-state='denied'], [data-state='unavailable']) {
     color: #f0c040;
 }
-.stream-fs-controls > [hidden] {
+.stream-fs-actions > [hidden] {
     display: none;
 }
 .stream-fs-controls .stream-fs-handle {
+    display: none;
+}
+.stream-fs-actions .stream-fs-handle::after {
     display: none;
 }
 .stream-css-fs:not(.stream-fs-bar) .stream-fs-controls .stream-fs-handle {
@@ -2614,21 +2630,46 @@ body.streaming-active::after {
 .stream-canvas-area:has(.stream-fs-controls) > .touch-pad-handle:not(.is-with-pad) {
     display: none;
 }
-.stream-fs-controls > :focus-visible {
+.stream-fs-controls :focus-visible {
     outline: 2px solid #79c0ff;
     outline-offset: 2px;
 }
 @media (hover: hover) {
-    .stream-fs-controls > button:hover {
+    .stream-fs-controls button:hover {
         background: rgba(0, 0, 0, 0.7);
         color: #fff;
     }
 }
 @media (any-pointer: coarse) {
-    .stream-fs-controls > :is(button, .stream-keyboard-status) {
+    .stream-fs-controls :is(button, .stream-keyboard-status) {
         flex-basis: 44px;
         width: 44px;
         height: 44px;
+    }
+}
+
+.stream-fs-controls .stream-fs-toggle {
+    flex: 0 0 auto;
+    width: 48px;
+    height: 24px;
+    border-radius: 0 0 10px 10px;
+    background: rgba(0, 0, 0, 0.3);
+}
+.stream-fs-controls[data-expanded='true'] .stream-fs-toggle > svg {
+    transform: rotate(180deg);
+}
+.stream-fs-controls button[aria-pressed='true'] {
+    color: #dbeafe;
+    background: rgba(37, 99, 235, 0.35);
+    border-color: rgba(147, 197, 253, 0.7);
+}
+.stream-css-fs.stream-fs-bar .stream-fs-controls {
+    display: none;
+}
+@media (any-pointer: coarse) {
+    .stream-fs-controls .stream-fs-toggle {
+        width: 48px;
+        height: 32px;
     }
 }
 

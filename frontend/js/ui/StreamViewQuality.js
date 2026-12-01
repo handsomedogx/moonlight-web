@@ -26,7 +26,7 @@ export class StreamViewQuality {
             this._statsToggleBtn || header.querySelector('#btn-stream-quit'),
         );
         this._qualityBtn = button;
-        const group = this._fullscreenControlsEl;
+        const group = this._fullscreenActionsEl || this._fullscreenControlsEl;
         if (group) {
             const fs = document.createElement('button');
             fs.type = 'button';
@@ -36,7 +36,10 @@ export class StreamViewQuality {
             fs.setAttribute('aria-label', t('stream.quality'));
             fs.setAttribute('aria-haspopup', 'dialog');
             fs.addEventListener('click', () => this._openQualityPanel());
-            group.insertBefore(fs, group.querySelector('.stream-fs-gamepad, .stream-fs-exit'));
+            group.insertBefore(
+                fs,
+                group.querySelector('.stream-fs-stats, .stream-fs-gamepad, .stream-fs-exit'),
+            );
             this._qualityFsBtn = fs;
         }
     }
@@ -64,6 +67,7 @@ export class StreamViewQuality {
                 this._qualityBtn?.setAttribute('aria-expanded', 'false');
                 this._qualityFsBtn?.setAttribute('aria-expanded', 'false');
                 this._releasePads('quality');
+                this._fullscreenToolbar?.refresh();
             },
         });
         this._qualityPanel.open();

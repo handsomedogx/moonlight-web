@@ -18,6 +18,8 @@
 import { t } from '../i18n/i18n.js';
 import { Icons } from './icons.js';
 import { Toast } from './Toast.js';
+import { FullscreenToolbar } from './FullscreenToolbar.js';
+import { createStreamStatsToggle } from './StreamStatsToggle.js';
 import { IS_MOBILE_OR_TABLET, IS_IOS, IS_STANDALONE } from '../util/BrowserDetect.js';
 
 /** @typedef {import('./StreamView.js').StreamView} StreamViewInstance */
@@ -92,6 +94,9 @@ export class StreamViewFullscreen {
         controls.className = 'stream-fs-controls';
         controls.setAttribute('role', 'group');
         controls.setAttribute('aria-label', t('stream.fullscreenControls'));
+        const actions = document.createElement('div');
+        actions.className = 'stream-fs-actions';
+        controls.appendChild(actions);
         // These gestures belong to the controls, never to the remote desktop.
         for (const type of [
             'pointerdown',
@@ -114,7 +119,7 @@ export class StreamViewFullscreen {
         status.tabIndex = 0;
         status.setAttribute('role', 'img');
         status.innerHTML = Icons.keyboard;
-        controls.appendChild(status);
+        actions.appendChild(status);
         this._keyboardStatusEl = status;
         const button = document.createElement('button');
         button.type = 'button';
@@ -127,17 +132,46 @@ export class StreamViewFullscreen {
             this._exitGamingMode();
             button.blur();
         });
-        controls.appendChild(button);
+        actions.appendChild(button);
         area.appendChild(controls);
         this._fullscreenControlsEl = controls;
+        this._fullscreenActionsEl = actions;
+        this._fullscreenToolbar = new FullscreenToolbar({
+            element: controls,
+            actions,
+            isHeld: () => !!this._qualityPanel?.el || this._fsBarHeld(),
+            onReveal: () => {
+                this._releaseAllPhysKeys?.();
+                this._disarmPointerCapture?.();
+                if (this.inputEl && document.pointerLockElement === this.inputEl)
+                    document.exitPointerLock?.();
+            },
+        });
         this._updateKeyboardLockStatus();
+        this._syncFullscreenControls();
     }
 
     /** The fullscreen gamepad control shares a layout with Exit on every device.
      * @this {StreamViewInstance} */
     _syncFullscreenControls() {
-        const group = this._fullscreenControlsEl;
+        const group = this._fullscreenActionsEl || this._fullscreenControlsEl;
         if (!group) return;
+        if (!this._statsFsBtn) {
+            this._statsFsBtn = createStreamStatsToggle(
+                !!(this._showPerfStats && !this._statsClosed),
+                () => this._toggleStatsFromMenu?.(),
+                { fullscreen: true },
+            );
+            group.insertBefore(this._statsFsBtn, group.querySelector('.stream-fs-exit'));
+        }
+        this._statsFsBtn.setAttribute(
+            'aria-pressed',
+            String(!!(this._showPerfStats && !this._statsClosed)),
+        );
+        const native = document.fullscreenElement || document.webkitFullscreenElement;
+        const active =
+            !this._standby && !!(this._cssFullscreen || (native && native.contains(this._rootEl)));
+        this._fullscreenToolbar?.setActive(active);
         const available = this._touchPadAvailable?.() === true;
         const offered = available || !!this._padBtn;
         let button = group.querySelector('.stream-fs-gamepad');
@@ -515,6 +549,7 @@ export class StreamViewFullscreen {
         if (installHint) this._showInstallHint();
 
         this._mountFsHandle();
+        this._syncFullscreenControls();
         // The handle hidden by choice: say once per entry where the header went,
         // after the install hint when that one has the spot.
         if (this._hideFsHandle && IS_MOBILE_OR_TABLET) {
@@ -553,11 +588,12 @@ export class StreamViewFullscreen {
         handle.className = 'stream-fs-handle';
         handle.title = t('stream.fsHandle');
         handle.setAttribute('aria-label', t('stream.fsHandle'));
+        if (this._fullscreenActionsEl) handle.innerHTML = Icons.menu;
         handle.addEventListener('click', (e) => {
             e.stopPropagation();
             this._showFsBar();
         });
-        (this._fullscreenControlsEl || area).prepend(handle);
+        (this._fullscreenActionsEl || this._fullscreenControlsEl || area).prepend(handle);
         this._fsHandleEl = handle;
     }
 
@@ -576,6 +612,7 @@ export class StreamViewFullscreen {
     _showFsBar() {
         if (!this._cssFullscreen || !this._rootEl) return;
         this._rootEl.classList.add('stream-fs-bar');
+        this._fullscreenToolbar?.hide();
         this._armFsBarTimer();
     }
 
@@ -795,6 +832,7 @@ export class StreamViewFullscreen {
         const streamView = this._rootEl || document.getElementById('stream-view');
         if (streamView) streamView.classList.remove('stream-css-fs');
         this._hideFsBar();
+        this._syncFullscreenControls();
 
         // Restore header fullscreen button visibility (per current orientation)
         this._updateMobileFsButtonVisibility();

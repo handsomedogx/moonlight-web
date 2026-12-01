@@ -2031,6 +2031,9 @@ export class StreamView {
         this._keyboardLockNoticeShown = false;
         this._keyboardStatusEl = null;
         this._fullscreenControlsEl = null;
+        this._fullscreenActionsEl = null;
+        this._fullscreenToolbar = null;
+        this._statsFsBtn = null;
         // The header's middle (Fullscreen button, volume) is laid out again on
         // the way out, on every platform: a stream that started fullscreen
         // ("Start streams in fullscreen") hid both, and on a desktop nothing
@@ -4624,6 +4627,7 @@ export class StreamView {
         this._showPerfStats = storedStatsVisibility(this._showPerfStats && !this._statsClosed);
         this._statsClosed = !this._showPerfStats;
         this._statsToggleBtn?.setAttribute('aria-pressed', String(this._showPerfStats));
+        this._statsFsBtn?.setAttribute('aria-pressed', String(this._showPerfStats));
         // The console handle follows the visible view.
         if (this._latencyProbe) window.mwLatency = this._latencyProbe;
         window.mwContentAge = this._contentAge;
@@ -5045,6 +5049,8 @@ export class StreamView {
         if (s.statsClosed) {
             this._statsClosed = true;
             if (this._overlayEl) this._overlayEl.style.display = 'none';
+            this._statsToggleBtn?.setAttribute('aria-pressed', 'false');
+            this._statsFsBtn?.setAttribute('aria-pressed', 'false');
         }
     }
 
@@ -6832,6 +6838,7 @@ export class StreamView {
             this._statsClosed = true;
             if (this._overlayEl) this._overlayEl.style.display = 'none';
             this._statsToggleBtn?.setAttribute('aria-pressed', 'false');
+            this._statsFsBtn?.setAttribute('aria-pressed', 'false');
             rememberStatsVisibility(false);
         }
     }
@@ -11038,6 +11045,8 @@ export class StreamView {
         document.removeEventListener('visibilitychange', this._onVisibilityChange);
         document.removeEventListener('fullscreenchange', this._onFsChangeLock);
         this._releaseKeyboardLock();
+        this._fullscreenToolbar?.destroy();
+        this._fullscreenToolbar = null;
         if (this.streamEl) {
             this.streamEl.removeEventListener('contextmenu', this._onContextMenu);
             // Touch events (mobile) — bound to the whole overlay
@@ -12002,6 +12011,16 @@ export class StreamView {
             if (chk('i', 'KeyI')) {
                 e.preventDefault();
                 if (!e.repeat) this._toggleStatsFromMenu();
+                return;
+            }
+
+            // Reach the fullscreen controls even while the mouse is locked.
+            if (chk('t', 'KeyT')) {
+                e.preventDefault();
+                if (!e.repeat && this._fullscreenToolbar?.active) {
+                    this._fullscreenToolbar.show(true);
+                    this._fullscreenToolbar.toggleButton.focus({ preventScroll: true });
+                }
                 return;
             }
 
@@ -14484,6 +14503,7 @@ export class StreamView {
             this._showPerfStats = true;
             this._statsClosed = false;
             this._statsToggleBtn?.setAttribute('aria-pressed', 'true');
+            this._statsFsBtn?.setAttribute('aria-pressed', 'true');
             rememberStatsVisibility(true);
             // The refresh never unhides the card (only the first frame does):
             // shown again here, or a second press would leave it hidden.

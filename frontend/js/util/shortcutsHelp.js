@@ -55,6 +55,7 @@ export function keyboardShortcutRows(isMac) {
         [t('stream.scMute'), ...mods, 'S'],
         [t('stream.scMic'), ...mods, 'P'],
         [t('stream.scStats'), ...mods, 'I'],
+        [t('stream.showFullscreenMenu'), ...mods, 'T'],
         [t('stream.scDesktopPrev'), ...mods, '←'],
         [t('stream.scDesktopNext'), ...mods, '→'],
     ];

@@ -1,4 +1,5 @@
 import { t } from '../i18n/i18n.js';
+import { Icons } from './icons.js';
 
 const SETTINGS_KEY = 'mw-streaming-settings';
 export const DEFAULT_STATS_VISIBLE = true;
@@ -32,13 +33,19 @@ export function rememberStatsVisibility(shown) {
     }
 }
 
-export function createStreamStatsToggle(shown, onToggle) {
+export function createStreamStatsToggle(shown, onToggle, { fullscreen = false } = {}) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.id = 'btn-stream-stats';
-    button.className = 'btn btn-secondary stream-stats-btn stream-ctl-prestart';
-    button.textContent = t('stream.remoteStats');
+    if (fullscreen) {
+        button.className = 'stream-fs-stats';
+        button.innerHTML = Icons.stats;
+    } else {
+        button.id = 'btn-stream-stats';
+        button.className = 'btn btn-secondary stream-stats-btn stream-ctl-prestart';
+        button.textContent = t('stream.remoteStats');
+    }
     button.title = t('settings.showPerfStats');
+    button.setAttribute('aria-label', t('stream.remoteStats'));
     button.setAttribute('aria-controls', 'stream-stats-overlay');
     button.setAttribute('aria-pressed', String(shown));
     button.onclick = onToggle;

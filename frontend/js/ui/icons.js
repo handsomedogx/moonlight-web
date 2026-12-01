@@ -57,6 +57,8 @@ export const Icons = {
         '<path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>',
     ),
     exitFullscreen: svg('<path d="M3 8h5V3M16 3v5h5M21 16h-5v5M8 21v-5H3"/>'),
+    pin: svg('<path d="M8 3h8l-1 6 4 4v2H5v-2l4-4-1-6ZM12 15v7"/>'),
+    stats: svg('<path d="M4 20h16M7 16v-5m5 5V4m5 12V8"/>'),
     quality: svg(
         '<path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
     ),
